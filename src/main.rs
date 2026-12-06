@@ -10157,8 +10157,18 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
 
         let tab_rows_target = if self.tab_second_row_wanted() { 1.0 } else { 0.0 };
         let is_tab_rows_animating = (self.tab_two_rows_progress - tab_rows_target).abs() > 0.001;
-        let is_card_hover_active = self.hovered_card_id.is_some()
-            || self.hover_anim_progress > 0.0
+        let is_card_hover_animating = if self.hovered_card_id.is_some() {
+            self.hover_anim_progress < 1.0
+        } else {
+            self.hover_anim_progress > 0.0
+        };
+        let is_hover_preview_waiting = self.hovered_card_id.as_deref().is_some_and(|vid| {
+            matches!(self.current_view, ViewMode::Home)
+                && self.hover_preview_requested_id.as_deref() != Some(vid)
+                && self.hover_started_at.is_some()
+        });
+        let is_card_hover_active = is_card_hover_animating
+            || is_hover_preview_waiting
             || self.hover_preview_player.is_some();
 
         let has_active_animation = is_transitioning
