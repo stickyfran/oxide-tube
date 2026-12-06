@@ -222,6 +222,10 @@ pub struct AppConfig {
     /// every tab into a single horizontally scrolled line.
     #[serde(default)]
     pub tab_two_rows: bool,
+    /// When enabled, displays a YouTube-style left sidebar with subscribed
+    /// channels (including live / new-video indicators) next to the Home grid.
+    #[serde(default = "default_true")]
+    pub show_subscriptions_sidebar: bool,
 }
 
 fn default_true() -> bool {
@@ -259,6 +263,7 @@ impl Default for AppConfig {
             incognito_mode: false,
             custom_titlebar: true,
             tab_two_rows: false,
+            show_subscriptions_sidebar: true,
         }
     }
 }

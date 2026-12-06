@@ -1479,6 +1479,7 @@ pub fn view_auth_modal<'a, Message: Clone + 'static>(
     current_theme: crate::config::AppTheme,
     custom_titlebar: bool,
     tab_two_rows: bool,
+    show_subscriptions_sidebar: bool,
     incognito_mode: bool,
     auto_pip_on_unfocus: bool,
     full_buffer_tabs: bool,
@@ -1503,6 +1504,7 @@ pub fn view_auth_modal<'a, Message: Clone + 'static>(
     on_select_theme: impl Fn(crate::config::AppTheme) -> Message + Copy + 'static,
     on_toggle_custom_titlebar: Message,
     on_toggle_tab_two_rows: Message,
+    on_toggle_subscriptions_sidebar: Message,
     on_toggle_incognito: Message,
     on_toggle_auto_pip: Message,
     on_toggle_full_buffer_tabs: Message,
@@ -1776,12 +1778,27 @@ pub fn view_auth_modal<'a, Message: Clone + 'static>(
             .spacing(12)
             .align_y(Alignment::Center);
 
+            let row_subscriptions_sidebar = row![
+                column![
+                    text("Barra Lateral de Suscripciones").size(13).color(COLOR_TEXT_PRIMARY),
+                    text("Muestra tus canales suscriptos a la izquierda del Home con indicador de videos nuevos y directos.")
+                        .size(11)
+                        .color(COLOR_TEXT_SECONDARY),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                render_toggle_switch(show_subscriptions_sidebar, on_toggle_subscriptions_sidebar),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+
             column![
                 text("Apariencia y Diseño").size(15).color(COLOR_TEXT_PRIMARY),
                 section_card(
                     column![
                         row_custom_titlebar,
                         row_tab_two_rows,
+                        row_subscriptions_sidebar,
                         column![
                             text("Tema de la Interfaz").size(12).color(COLOR_TEXT_SECONDARY),
                             theme_row,

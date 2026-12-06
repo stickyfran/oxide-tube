@@ -51,6 +51,44 @@ impl AuthSession {
         self.cookies.contains_key("SAPISID") || self.cookies.contains_key("__Secure-3PAPISID")
     }
 
+    /// Reads a key from YouTube's `PREF` cookie (e.g., `gl=AR&hl=es-419`).
+    pub fn pref_param(&self, key: &str) -> Option<String> {
+        let pref = self.cookies.get("PREF")?;
+        for part in pref.split('&') {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim() == key {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the explicit 2-letter country code from the `PREF` cookie (`gl=XX`), if any.
+    pub fn pref_gl(&self) -> Option<String> {
+        let raw = self.pref_param("gl")?;
+        if raw.len() == 2 && raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+            Some(raw.to_ascii_uppercase())
+        } else {
+            None
+        }
+    }
+
+    /// Returns the explicit interface language from the `PREF` cookie (`hl=...`), if any.
+    pub fn pref_hl(&self) -> Option<String> {
+        let raw = self.pref_param("hl")?.replace('_', "-");
+        if (2..=12).contains(&raw.len())
+            && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            Some(raw)
+        } else {
+            None
+        }
+    }
+
     pub fn set_cookie(&mut self, name: &str, value: &str) {
         if name.starts_with("ST-") || value.is_empty() {
             return;
@@ -695,6 +733,8 @@ impl AuthSession {
             .build()
             .unwrap_or_default();
 
+        let locale = crate::innertube::resolve_client_locale(Some(self), None);
+
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(reqwest::header::USER_AGENT, reqwest::header::HeaderValue::from_static(USER_AGENT_STR));
         headers.insert(reqwest::header::ORIGIN, reqwest::header::HeaderValue::from_static(YOUTUBE_ORIGIN));
@@ -702,6 +742,9 @@ impl AuthSession {
         headers.insert("X-Goog-AuthUser", reqwest::header::HeaderValue::from_static("0"));
         headers.insert("X-Youtube-Client-Name", reqwest::header::HeaderValue::from_static(INNERTUBE_CLIENT_NAME));
         headers.insert("X-Youtube-Client-Version", reqwest::header::HeaderValue::from_static(INNERTUBE_CLIENT_VERSION));
+        if let Ok(al) = reqwest::header::HeaderValue::from_str(&crate::innertube::accept_language_header(&locale.hl)) {
+            headers.insert(reqwest::header::ACCEPT_LANGUAGE, al);
+        }
         if let Ok(v) = reqwest::header::HeaderValue::from_str(&auth_val) {
             headers.insert(reqwest::header::AUTHORIZATION, v);
         }
@@ -711,15 +754,7 @@ impl AuthSession {
         }
 
         let body = serde_json::json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": INNERTUBE_CLIENT_VERSION,
-                    "hl": "es",
-                    "gl": "ES",
-                    "utcOffsetMinutes": 0
-                }
-            }
+            "context": crate::innertube::build_web_context_for_locale(&locale)
         });
 
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/account/account_menu?prettyPrint=false");
@@ -1348,5 +1383,27 @@ mod tests {
         assert!(!session.cookies.values().any(|v| v == "wrong-domain"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pref_cookie_parses_gl_and_hl_overrides() {
+        let mut session = AuthSession::new();
+        session.set_cookie("PREF", "tz=America.Buenos_Aires&f6=40000000&hl=es-419&gl=uy");
+        assert_eq!(session.pref_gl().as_deref(), Some("UY"));
+        assert_eq!(session.pref_hl().as_deref(), Some("es-419"));
+
+        let mut underscore_hl = AuthSession::new();
+        underscore_hl.set_cookie("PREF", "hl=pt_PT&f4=4000000");
+        assert_eq!(underscore_hl.pref_gl(), None);
+        assert_eq!(underscore_hl.pref_hl().as_deref(), Some("pt-PT"));
+
+        let mut invalid = AuthSession::new();
+        invalid.set_cookie("PREF", "gl=123&hl=x&other_gl=US");
+        assert_eq!(invalid.pref_gl(), None);
+        assert_eq!(invalid.pref_hl(), None);
+
+        let empty = AuthSession::new();
+        assert_eq!(empty.pref_gl(), None);
+        assert_eq!(empty.pref_hl(), None);
     }
 }

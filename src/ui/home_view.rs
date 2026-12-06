@@ -1,10 +1,36 @@
 use crate::config::{CardStyle, GridColumnsConfig};
-use crate::innertube::VideoCard;
-use crate::ui::icons::{icon_live_dot, view_avatar_image_or_badge_with_radius};
+use crate::innertube::{SubscribedChannel, VideoCard};
+use crate::ui::icons::{
+    icon_live_dot, icon_subscriptions, icon_volume, icon_volume_mute,
+    view_avatar_image_or_badge_with_radius,
+};
 use crate::ui::theme::*;
-use iced::widget::{button, column, container, image, mouse_area, row, scrollable, stack, text, Space};
-use iced::{Alignment, Element, Length};
+use iced::widget::{button, column, container, image, mouse_area, row, scrollable, slider, stack, text, Space};
+use iced::{Alignment, Color, Element, Length};
 use std::collections::HashMap;
+
+pub const SUBSCRIPTIONS_SIDEBAR_WIDTH: f32 = 228.0;
+
+pub struct HoverPreviewView<'a> {
+    pub video_id: &'a str,
+    pub frame: Option<&'a image::Handle>,
+    pub muted: bool,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub is_loading: bool,
+}
+
+fn format_preview_time(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
 
 /// Calculates column count and 16:9 thumbnail height matching YouTube Desktop specs
 pub fn calculate_grid_layout(window_width: f32, cols_pref: GridColumnsConfig) -> (usize, f32) {
@@ -53,22 +79,32 @@ pub fn view_video_card<'a, Message: Clone + 'static>(
     blur_amount: f32,
     thumb_height: f32,
     card_style: CardStyle,
+    hover_t: f32,
+    card_tint: Option<Color>,
+    hover_preview: Option<&HoverPreviewView<'a>>,
     on_open_video: impl Fn(String) -> Message + 'static,
     on_open_video_new_tab: impl Fn(String) -> Message + 'static,
     on_open_channel: impl Fn(String) -> Message + 'static,
+    on_hover_enter: impl Fn(String) -> Message + 'static,
+    on_hover_exit: impl Fn(String) -> Message + 'static,
+    on_toggle_hover_mute: Message,
+    on_hover_seek: impl Fn(f32) -> Message + Copy + 'static,
 ) -> Element<'a, Message> {
     let vid_id = video.video_id.clone();
     let chan_id = video.channel_id.clone();
     let blur = blur_amount.clamp(0.0, 1.0);
     let text_alpha = (1.0 - blur * 0.62).clamp(0.25, 1.0);
+    let active_preview = hover_preview.filter(|hp| hp.video_id == video.video_id);
 
     let (thumb_radius, badge_radius, avatar_radius) = match card_style {
         CardStyle::Squircle => (12, 4, 18.0),
         CardStyle::Rectangular => (0, 0, 0.0),
     };
 
-    // YouTube-style duration or live badge
-    let badge_element: Element<'a, Message> = if video.is_live {
+    // YouTube-style duration or live badge (hidden once live preview frames take over)
+    let badge_element: Element<'a, Message> = if active_preview.is_some_and(|hp| hp.frame.is_some()) {
+        Space::with_width(Length::Fixed(0.0)).into()
+    } else if video.is_live {
         container(
             row![
                 icon_live_dot(8.0),
@@ -105,10 +141,103 @@ pub fn view_video_card<'a, Message: Clone + 'static>(
         Space::with_width(Length::Fixed(0.0)).into()
     };
 
+    let top_controls_row: Element<'a, Message> = if let Some(hp) = active_preview {
+        let mute_icon = if hp.muted {
+            icon_volume_mute(15.0)
+        } else {
+            icon_volume(15.0)
+        };
+        let mute_btn = button(mute_icon)
+            .padding([5, 7])
+            .style(move |_t, status| {
+                let alpha = match status {
+                    button::Status::Hovered | button::Status::Pressed => 0.92,
+                    _ => 0.78,
+                };
+                button::Style {
+                    background: Some(Color::from_rgba(0.06, 0.06, 0.06, alpha).into()),
+                    border: iced::border::rounded(14),
+                    text_color: Color::WHITE,
+                    ..button::Style::default()
+                }
+            })
+            .on_press(on_toggle_hover_mute);
+
+        row![Space::with_width(Length::Fill), mute_btn]
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        Space::with_height(Length::Fixed(0.0)).into()
+    };
+
+    let bottom_overlay: Element<'a, Message> = if let Some(hp) = active_preview {
+        if hp.frame.is_some() {
+            let pos_str = format_preview_time(hp.position_secs);
+            let time_label = if video.is_live {
+                row![
+                    icon_live_dot(7.0),
+                    text("EN DIRECTO").size(11).color(Color::WHITE),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+            } else if hp.duration_secs > 0.0 {
+                row![text(format!("{pos_str} / {}", format_preview_time(hp.duration_secs)))
+                    .size(11)
+                    .color(Color::WHITE)]
+            } else {
+                row![text(pos_str).size(11).color(Color::WHITE)]
+            };
+
+            let mut bar_col = column![time_label].spacing(3).width(Length::Fill);
+            if !video.is_live && hp.duration_secs > 0.0 {
+                let frac = (hp.position_secs / hp.duration_secs).clamp(0.0, 1.0) as f32;
+                bar_col = bar_col.push(
+                    slider(0.0..=1.0, frac, on_hover_seek)
+                        .step(0.005_f32)
+                        .width(Length::Fill)
+                        .height(12.0)
+                        .style(youtube_seek_slider),
+                );
+            }
+
+            container(bar_col)
+                .width(Length::Fill)
+                .padding([5, 8])
+                .style(move |_t| container::Style {
+                    background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.72).into()),
+                    border: iced::border::rounded(thumb_radius.min(8)),
+                    ..container::Style::default()
+                })
+                .into()
+        } else if hp.is_loading {
+            row![
+                container(
+                    text("Cargando vista previa...").size(11).color(Color::WHITE),
+                )
+                .padding([2, 6])
+                .style(move |_t| container::Style {
+                    background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.75).into()),
+                    border: iced::border::rounded(badge_radius),
+                    ..container::Style::default()
+                }),
+                Space::with_width(Length::Fill),
+                badge_element,
+            ]
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            row![Space::with_width(Length::Fill), badge_element].into()
+        }
+    } else {
+        row![Space::with_width(Length::Fill), badge_element].into()
+    };
+
     let badge_overlay = container(
         column![
+            top_controls_row,
             Space::with_height(Length::Fill),
-            row![Space::with_width(Length::Fill), badge_element],
+            bottom_overlay,
         ],
     )
     .width(Length::Fill)
@@ -121,7 +250,13 @@ pub fn view_video_card<'a, Message: Clone + 'static>(
         thumb_handle
     };
 
-    let base_thumb: Element<'a, Message> = if let Some(h) = active_thumb {
+    let base_thumb: Element<'a, Message> = if let Some(hp) = active_preview.filter(|p| p.frame.is_some()) {
+        image(hp.frame.unwrap().clone())
+            .width(Length::Fill)
+            .height(Length::Fixed(thumb_height))
+            .content_fit(iced::ContentFit::Cover)
+            .into()
+    } else if let Some(h) = active_thumb {
         image(h.clone())
             .width(Length::Fill)
             .height(Length::Fixed(thumb_height))
@@ -292,12 +427,14 @@ pub fn view_video_card<'a, Message: Clone + 'static>(
         .spacing(10);
 
     let card_btn = button(card_content)
-        .style(home_card_button(card_style))
+        .style(home_card_tinted_button(card_style, hover_t, card_tint))
         .padding(6)
         .width(Length::FillPortion(1))
         .on_press(on_open_video(vid_id.clone()));
 
     mouse_area(card_btn)
+        .on_enter(on_hover_enter(vid_id.clone()))
+        .on_exit(on_hover_exit(vid_id.clone()))
         .on_middle_press(on_open_video_new_tab(vid_id))
         .into()
 }
@@ -376,9 +513,16 @@ pub fn view_home_grid<'a, Message: Clone + 'static>(
     card_style: CardStyle,
     home_columns: GridColumnsConfig,
     is_loading_more: bool,
+    hovered_card: Option<(&'a str, f32)>,
+    card_tints: &'a HashMap<String, Color>,
+    hover_preview: Option<HoverPreviewView<'a>>,
     on_open_video: impl Fn(String) -> Message + Copy + 'static,
     on_open_video_new_tab: impl Fn(String) -> Message + Copy + 'static,
     on_open_channel: impl Fn(String) -> Message + Copy + 'static,
+    on_hover_enter: impl Fn(String) -> Message + Copy + 'static,
+    on_hover_exit: impl Fn(String) -> Message + Copy + 'static,
+    on_toggle_hover_mute: Message,
+    on_hover_seek: impl Fn(f32) -> Message + Copy + 'static,
     on_scroll: impl Fn(iced::widget::scrollable::Viewport) -> Message + 'static,
 ) -> Element<'a, Message> {
     let (chunk_size, thumb_height) = calculate_grid_layout(window_width, home_columns);
@@ -404,6 +548,11 @@ pub fn view_home_grid<'a, Message: Clone + 'static>(
                 let blurred_thumb = blurred_cache.get(&video.thumbnail_url);
                 let avatar = thumbnail_cache.get(&video.channel_avatar);
                 let blurred_avatar = blurred_cache.get(&video.channel_avatar);
+                let hover_t = hovered_card
+                    .filter(|(id, _)| *id == video.video_id)
+                    .map(|(_, t)| t)
+                    .unwrap_or(0.0);
+                let card_tint = card_tints.get(&video.thumbnail_url).copied();
                 row_cards = row_cards.push(view_video_card(
                     video,
                     thumb,
@@ -413,9 +562,16 @@ pub fn view_home_grid<'a, Message: Clone + 'static>(
                     blur_amount,
                     thumb_height,
                     card_style,
+                    hover_t,
+                    card_tint,
+                    hover_preview.as_ref(),
                     on_open_video,
                     on_open_video_new_tab,
                     on_open_channel,
+                    on_hover_enter,
+                    on_hover_exit,
+                    on_toggle_hover_mute.clone(),
+                    on_hover_seek,
                 ));
             }
             for _ in chunk_len..chunk_size {
@@ -451,5 +607,109 @@ pub fn view_home_grid<'a, Message: Clone + 'static>(
     .height(Length::Fill)
     .clip(true)
     .style(main_container)
+    .into()
+}
+
+pub fn view_subscriptions_sidebar<'a, Message: Clone + 'static>(
+    channels: &'a [SubscribedChannel],
+    thumbnail_cache: &'a HashMap<String, image::Handle>,
+    on_open_channel: impl Fn(String) -> Message + Copy + 'static,
+    on_open_all_subscriptions: Message,
+) -> Element<'a, Message> {
+    let header_btn = button(
+        row![
+            icon_subscriptions(16.0),
+            text("Suscripciones").size(14).color(COLOR_TEXT_PRIMARY),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .style(ghost_button)
+    .padding([8, 12])
+    .width(Length::Fill)
+    .on_press(on_open_all_subscriptions);
+
+    let mut list_col = column![header_btn].spacing(2).width(Length::Fill);
+
+    if channels.is_empty() {
+        list_col = list_col.push(
+            container(
+                text("Iniciá sesión para ver tus suscripciones.")
+                    .size(12)
+                    .color(COLOR_TEXT_SECONDARY),
+            )
+            .padding([8, 12]),
+        );
+    } else {
+        for ch in channels {
+            let avatar_handle = thumbnail_cache.get(&ch.avatar_url);
+            let avatar = view_avatar_image_or_badge_with_radius(&ch.title, avatar_handle, 24.0, 11.0, 12.0);
+            let title_str: std::borrow::Cow<'a, str> = if ch.title.chars().count() > 20 {
+                let mut s: String = ch.title.chars().take(18).collect();
+                s.push_str("...");
+                std::borrow::Cow::Owned(s)
+            } else {
+                std::borrow::Cow::Borrowed(&ch.title)
+            };
+
+            let status_badge: Element<'a, Message> = if ch.is_live {
+                icon_live_dot(8.0)
+            } else if ch.has_new_content {
+                container(Space::with_width(Length::Fixed(5.0)).height(Length::Fixed(5.0)))
+                    .width(Length::Fixed(5.0))
+                    .height(Length::Fixed(5.0))
+                    .style(|_t| container::Style {
+                        background: Some(Color::from_rgb8(0x3e, 0xa6, 0xff).into()),
+                        border: iced::border::rounded(2.5),
+                        ..container::Style::default()
+                    })
+                    .into()
+            } else {
+                Space::with_width(Length::Fixed(0.0)).into()
+            };
+
+            let row_btn = button(
+                row![
+                    avatar,
+                    text(title_str).size(13).color(COLOR_TEXT_PRIMARY).width(Length::Fill),
+                    status_badge,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .style(ghost_button)
+            .padding([7, 12])
+            .width(Length::Fill)
+            .on_press(on_open_channel(ch.channel_id.clone()));
+
+            list_col = list_col.push(row_btn);
+        }
+    }
+
+    container(
+        scrollable(
+            container(list_col)
+                .padding(iced::Padding {
+                    top: 12.0,
+                    right: 6.0,
+                    bottom: 24.0,
+                    left: 8.0,
+                })
+                .width(Length::Fill),
+        )
+        .height(Length::Fill),
+    )
+    .width(Length::Fixed(SUBSCRIPTIONS_SIDEBAR_WIDTH))
+    .height(Length::Fill)
+    .style(|_t| container::Style {
+        background: Some(color_bg().into()),
+        border: iced::Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    })
     .into()
 }

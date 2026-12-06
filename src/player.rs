@@ -1993,6 +1993,300 @@ impl Drop for WaylandZeroCopyPlayer {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum HoverPreviewCmd {
+    SetMuted(bool),
+    SeekFraction(f64),
+    Stop,
+}
+
+/// Lightweight on-demand software `libmpv` player for Home card hover previews.
+///
+/// Created lazily on hover dwell and torn down asynchronously on exit so idle RAM stays at 0 MB.
+pub struct HoverPreviewPlayer {
+    cmd_tx: Sender<HoverPreviewCmd>,
+    stop_flag: Arc<AtomicBool>,
+    latest_frame: Arc<Mutex<Option<iced::widget::image::Handle>>>,
+    position_ms: Arc<AtomicU64>,
+    duration_ms: Arc<AtomicU64>,
+}
+
+impl HoverPreviewPlayer {
+    const PREVIEW_W: i32 = 480;
+    const PREVIEW_H: i32 = 270;
+
+    pub fn start(
+        video_url: String,
+        audio_url: Option<String>,
+        muted: bool,
+    ) -> Result<Self, String> {
+        let (cmd_tx, cmd_rx) = bounded::<HoverPreviewCmd>(16);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let latest_frame = Arc::new(Mutex::new(None));
+        let position_ms = Arc::new(AtomicU64::new(0));
+        let duration_ms = Arc::new(AtomicU64::new(0));
+
+        let worker_stop = stop_flag.clone();
+        let worker_frame = latest_frame.clone();
+        let worker_pos = position_ms.clone();
+        let worker_dur = duration_ms.clone();
+
+        std::thread::Builder::new()
+            .name("hover-preview-mpv".to_string())
+            .spawn(move || {
+                let ctx = unsafe { mpv_create() };
+                if ctx.is_null() {
+                    return;
+                }
+
+                let set_opt = |k: &std::ffi::CStr, v: &std::ffi::CStr| unsafe {
+                    mpv_set_option_string(ctx, k.as_ptr(), v.as_ptr());
+                };
+                set_opt(c"vo", c"libmpv");
+                set_opt(c"hwdec", c"no");
+                set_opt(c"load-scripts", c"no");
+                set_opt(c"osc", c"no");
+                set_opt(c"osd-bar", c"no");
+                set_opt(c"input-default-bindings", c"no");
+                set_opt(c"input-vo-keyboard", c"no");
+                set_opt(c"ytdl", c"no");
+                set_opt(c"cache", c"yes");
+                set_opt(c"demuxer-max-bytes", c"4M");
+                set_opt(c"demuxer-max-back-bytes", c"1M");
+                set_opt(c"demuxer-readahead-secs", c"6");
+                set_opt(c"loop-file", c"inf");
+                set_opt(c"volume", c"85");
+                set_opt(c"mute", if muted { c"yes" } else { c"no" });
+                set_opt(
+                    c"user-agent",
+                    c"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+                );
+                set_opt(
+                    c"http-header-fields",
+                    c"Origin: https://www.youtube.com,Referer: https://www.youtube.com/",
+                );
+
+                if unsafe { mpv_initialize(ctx) } < 0 {
+                    unsafe { mpv_terminate_destroy(ctx) };
+                    return;
+                }
+
+                let mut r_ctx: *mut MpvRenderContext = std::ptr::null_mut();
+                let sw_api = c"sw";
+                let init_params = [
+                    MpvRenderParam {
+                        type_: MPV_RENDER_PARAM_API_TYPE,
+                        data: sw_api.as_ptr() as _,
+                    },
+                    MpvRenderParam {
+                        type_: MPV_RENDER_PARAM_INVALID,
+                        data: std::ptr::null_mut(),
+                    },
+                ];
+                if unsafe { mpv_render_context_create(&mut r_ctx, ctx, init_params.as_ptr()) } < 0
+                    || r_ctx.is_null()
+                {
+                    unsafe { mpv_terminate_destroy(ctx) };
+                    return;
+                }
+
+                if let Ok(c_url) = CString::new(video_url) {
+                    let c_load = c"loadfile";
+                    let c_rep = c"replace";
+                    let c_idx = c"-1";
+                    if let Some(a_url) = audio_url {
+                        if let Ok(c_opt) = CString::new(format!(
+                            "audio-file=\"{}\"",
+                            a_url.replace('"', "\\\"")
+                        )) {
+                            let cmd = [
+                                c_load.as_ptr(),
+                                c_url.as_ptr(),
+                                c_rep.as_ptr(),
+                                c_idx.as_ptr(),
+                                c_opt.as_ptr(),
+                                std::ptr::null(),
+                            ];
+                            unsafe { mpv_command(ctx, cmd.as_ptr()) };
+                        }
+                    } else {
+                        let cmd = [
+                            c_load.as_ptr(),
+                            c_url.as_ptr(),
+                            c_rep.as_ptr(),
+                            std::ptr::null(),
+                        ];
+                        unsafe { mpv_command(ctx, cmd.as_ptr()) };
+                    }
+                }
+
+                let mut sw_buf = vec![0u8; (Self::PREVIEW_W * Self::PREVIEW_H * 4) as usize];
+                let mut size = [Self::PREVIEW_W, Self::PREVIEW_H];
+                let mut stride = (Self::PREVIEW_W * 4) as usize;
+                let fmt_rgba = c"rgba";
+
+                while !worker_stop.load(Ordering::Acquire) {
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        match cmd {
+                            HoverPreviewCmd::SetMuted(m) => unsafe {
+                                mpv_set_property_string(
+                                    ctx,
+                                    c"mute".as_ptr(),
+                                    if m { c"yes" } else { c"no" }.as_ptr(),
+                                );
+                            },
+                            HoverPreviewCmd::SeekFraction(frac) => {
+                                let pct = (frac.clamp(0.0, 1.0) * 100.0).clamp(0.0, 99.8);
+                                if let Ok(c_pct) = CString::new(format!("{pct:.2}")) {
+                                    let cmd = [
+                                        c"seek".as_ptr(),
+                                        c_pct.as_ptr(),
+                                        c"absolute-percent".as_ptr(),
+                                        std::ptr::null(),
+                                    ];
+                                    unsafe { mpv_command(ctx, cmd.as_ptr()) };
+                                }
+                            }
+                            HoverPreviewCmd::Stop => {
+                                worker_stop.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    loop {
+                        let ev = unsafe { mpv_wait_event(ctx, 0.0) };
+                        if ev.is_null() {
+                            break;
+                        }
+                        let eid = unsafe { (*ev).event_id };
+                        if eid == MPV_EVENT_NONE || eid == MPV_EVENT_SHUTDOWN {
+                            if eid == MPV_EVENT_SHUTDOWN {
+                                worker_stop.store(true, Ordering::Release);
+                            }
+                            break;
+                        }
+                    }
+
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    let mut pos_s: f64 = 0.0;
+                    if unsafe {
+                        mpv_get_property(
+                            ctx,
+                            c"time-pos".as_ptr(),
+                            MPV_FORMAT_DOUBLE,
+                            &mut pos_s as *mut f64 as _,
+                        )
+                    } >= 0
+                        && pos_s.is_finite()
+                    {
+                        worker_pos.store((pos_s.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+                    }
+
+                    let mut dur_s: f64 = 0.0;
+                    if unsafe {
+                        mpv_get_property(
+                            ctx,
+                            c"duration".as_ptr(),
+                            MPV_FORMAT_DOUBLE,
+                            &mut dur_s as *mut f64 as _,
+                        )
+                    } >= 0
+                        && dur_s.is_finite()
+                        && dur_s > 0.0
+                    {
+                        worker_dur.store((dur_s * 1000.0) as u64, Ordering::Relaxed);
+                    }
+
+                    if unsafe { mpv_render_context_update(r_ctx) } & MPV_RENDER_UPDATE_FRAME != 0 {
+                        let render_params = [
+                            MpvRenderParam {
+                                type_: MPV_RENDER_PARAM_SW_SIZE,
+                                data: size.as_mut_ptr() as _,
+                            },
+                            MpvRenderParam {
+                                type_: MPV_RENDER_PARAM_SW_FORMAT,
+                                data: fmt_rgba.as_ptr() as _,
+                            },
+                            MpvRenderParam {
+                                type_: MPV_RENDER_PARAM_SW_STRIDE,
+                                data: &mut stride as *mut usize as _,
+                            },
+                            MpvRenderParam {
+                                type_: MPV_RENDER_PARAM_SW_POINTER,
+                                data: sw_buf.as_mut_ptr() as _,
+                            },
+                            MpvRenderParam {
+                                type_: MPV_RENDER_PARAM_INVALID,
+                                data: std::ptr::null_mut(),
+                            },
+                        ];
+                        let err = unsafe { mpv_render_context_render(r_ctx, render_params.as_ptr()) };
+                        if err >= 0 {
+                            let handle = iced::widget::image::Handle::from_rgba(
+                                Self::PREVIEW_W as u32,
+                                Self::PREVIEW_H as u32,
+                                sw_buf.clone(),
+                            );
+                            *worker_frame.safe_lock() = Some(handle);
+                        }
+                    }
+
+                    std::thread::sleep(std::time::Duration::from_millis(24));
+                }
+
+                unsafe {
+                    mpv_render_context_free(r_ctx);
+                    mpv_terminate_destroy(ctx);
+                }
+            })
+            .map_err(|e| format!("Failed to spawn hover preview worker: {e}"))?;
+
+        Ok(Self {
+            cmd_tx,
+            stop_flag,
+            latest_frame,
+            position_ms,
+            duration_ms,
+        })
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        let _ = self.cmd_tx.try_send(HoverPreviewCmd::SetMuted(muted));
+    }
+
+    pub fn seek_to_fraction(&self, frac: f64) {
+        let _ = self.cmd_tx.try_send(HoverPreviewCmd::SeekFraction(frac));
+    }
+
+    pub fn latest_frame(&self) -> Option<iced::widget::image::Handle> {
+        self.latest_frame.safe_lock().clone()
+    }
+
+    pub fn position_and_duration(&self) -> (f64, f64) {
+        let pos = self.position_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        let dur = self.duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        (pos, dur)
+    }
+
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        let _ = self.cmd_tx.try_send(HoverPreviewCmd::Stop);
+    }
+}
+
+impl Drop for HoverPreviewPlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::fit_video_in_rect;

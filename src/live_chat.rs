@@ -1,5 +1,5 @@
 use crate::auth::AuthSession;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, ORIGIN, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, ORIGIN, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -82,6 +82,10 @@ impl LiveChatManager {
         headers.insert("X-Youtube-Client-Version", HeaderValue::from_static("2.20261015.01.00"));
 
         let session = self.session.read().await;
+        let locale = crate::innertube::resolve_client_locale(Some(&*session), None);
+        if let Ok(al) = HeaderValue::from_str(&crate::innertube::accept_language_header(&locale.hl)) {
+            headers.insert(ACCEPT_LANGUAGE, al);
+        }
         let cookie_str = session.cookie_header();
         if !cookie_str.is_empty() {
             if let Ok(c) = HeaderValue::from_str(&cookie_str) {
@@ -129,16 +133,18 @@ impl LiveChatManager {
                     }
                 };
 
+                let (cookie_str, auth_opt, locale) = {
+                    let s = session.read().await;
+                    (
+                        s.cookie_header(),
+                        s.get_authorization_header(),
+                        crate::innertube::resolve_client_locale(Some(&*s), None),
+                    )
+                };
+
                 let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/live_chat/get_live_chat?prettyPrint=false");
                 let body = serde_json::json!({
-                    "context": {
-                        "client": {
-                            "clientName": "WEB",
-                            "clientVersion": "2.20261015.01.00",
-                            "hl": "es",
-                            "gl": "ES"
-                        }
-                    },
+                    "context": crate::innertube::build_web_context_for_locale(&locale),
                     "continuation": token_str
                 });
 
@@ -148,19 +154,17 @@ impl LiveChatManager {
                 headers.insert("X-Origin", HeaderValue::from_static(YOUTUBE_ORIGIN));
                 headers.insert("X-Youtube-Client-Name", HeaderValue::from_static("1"));
                 headers.insert("X-Youtube-Client-Version", HeaderValue::from_static("2.20261015.01.00"));
-
-                {
-                    let s = session.read().await;
-                    let cookie_str = s.cookie_header();
-                    if !cookie_str.is_empty() {
-                        if let Ok(c) = HeaderValue::from_str(&cookie_str) {
-                            headers.insert(COOKIE, c);
-                        }
+                if let Ok(al) = HeaderValue::from_str(&crate::innertube::accept_language_header(&locale.hl)) {
+                    headers.insert(ACCEPT_LANGUAGE, al);
+                }
+                if !cookie_str.is_empty() {
+                    if let Ok(c) = HeaderValue::from_str(&cookie_str) {
+                        headers.insert(COOKIE, c);
                     }
-                    if let Some(a_str) = s.get_authorization_header() {
-                        if let Ok(a) = HeaderValue::from_str(&a_str) {
-                            headers.insert(AUTHORIZATION, a);
-                        }
+                }
+                if let Some(a_str) = auth_opt {
+                    if let Ok(a) = HeaderValue::from_str(&a_str) {
+                        headers.insert(AUTHORIZATION, a);
                     }
                 }
 

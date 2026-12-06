@@ -1,6 +1,6 @@
 use crate::auth::AuthSession;
 use crate::ui::watch_view::{extract_timestamps, extract_unique_urls};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, ORIGIN, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, ORIGIN, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -165,10 +165,182 @@ pub struct ChannelTab {
     pub videos: Vec<VideoCard>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscribedChannel {
+    pub channel_id: String,
+    pub title: String,
+    pub avatar_url: String,
+    pub has_new_content: bool,
+    pub is_live: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClientLocale {
+    pub hl: String,
+    pub gl: Option<String>,
+    pub utc_offset_minutes: i32,
+}
+
+/// Returns the local machine's current UTC offset in minutes (e.g. `-180` for UTC-3).
+pub(crate) fn local_utc_offset_minutes() -> i32 {
+    chrono::Local::now().offset().local_minus_utc() / 60
+}
+
+/// Maps a POSIX locale string (e.g. `es_AR.UTF-8`, `pt_BR`, `en_GB@euro`) to YouTube's `hl` code.
+pub(crate) fn parse_posix_locale_to_youtube_hl(
+    raw: &str,
+    detected_country: Option<&str>,
+) -> Option<String> {
+    let base = raw
+        .trim()
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    if base.is_empty()
+        || base.eq_ignore_ascii_case("C")
+        || base.eq_ignore_ascii_case("POSIX")
+    {
+        return None;
+    }
+
+    let (lang_raw, region_raw) = match base.split_once(|c| c == '_' || c == '-') {
+        Some((l, r)) => (l.trim(), Some(r.trim())),
+        None => (base, None),
+    };
+
+    if !(2..=3).contains(&lang_raw.len()) || !lang_raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+
+    let lang = lang_raw.to_ascii_lowercase();
+    let region = region_raw
+        .filter(|r| !r.is_empty())
+        .map(|r| r.to_ascii_uppercase());
+
+    let mapped = match lang.as_str() {
+        "es" => match region.as_deref() {
+            Some("ES") => "es".to_string(),
+            Some(_) => "es-419".to_string(),
+            None => {
+                if detected_country.is_some_and(|c| c.eq_ignore_ascii_case("ES")) {
+                    "es".to_string()
+                } else {
+                    "es-419".to_string()
+                }
+            }
+        },
+        "pt" => match region.as_deref() {
+            Some("PT") => "pt-PT".to_string(),
+            _ => "pt".to_string(),
+        },
+        "zh" => match region.as_deref() {
+            Some("TW" | "HK" | "MO") => "zh-TW".to_string(),
+            Some(r) if r.starts_with("HANT") => "zh-TW".to_string(),
+            _ => "zh-CN".to_string(),
+        },
+        "en" => match region.as_deref() {
+            Some("GB") => "en-GB".to_string(),
+            Some("IN") => "en-IN".to_string(),
+            _ => "en".to_string(),
+        },
+        "fr" => match region.as_deref() {
+            Some("CA") => "fr-CA".to_string(),
+            _ => "fr".to_string(),
+        },
+        _ => lang,
+    };
+
+    Some(mapped)
+}
+
+fn detect_system_youtube_hl(detected_country: Option<&str>) -> Option<String> {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(hl) = parse_posix_locale_to_youtube_hl(&val, detected_country) {
+                return Some(hl);
+            }
+        }
+    }
+    if let Ok(val) = std::env::var("LANGUAGE") {
+        for entry in val.split(':') {
+            if let Some(hl) = parse_posix_locale_to_youtube_hl(entry, detected_country) {
+                return Some(hl);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves YouTube `hl`, optional explicit `gl` override, and timezone offset.
+///
+/// Leaving `gl` as `None` mirrors youtube.com default behavior so YouTube resolves
+/// the user's region directly from the request's IP address on every request.
+pub(crate) fn resolve_client_locale(
+    session: Option<&AuthSession>,
+    detected_country: Option<&str>,
+) -> ClientLocale {
+    let gl = session.and_then(AuthSession::pref_gl);
+    let hl = session
+        .and_then(AuthSession::pref_hl)
+        .or_else(|| detect_system_youtube_hl(detected_country))
+        .unwrap_or_else(|| {
+            if detected_country.is_some_and(|c| c.eq_ignore_ascii_case("ES")) {
+                "es".to_string()
+            } else {
+                "es-419".to_string()
+            }
+        });
+    ClientLocale {
+        hl,
+        gl,
+        utc_offset_minutes: local_utc_offset_minutes(),
+    }
+}
+
+pub(crate) fn build_web_context_for_locale(locale: &ClientLocale) -> Value {
+    let mut client = serde_json::Map::new();
+    client.insert("clientName".to_string(), Value::String("WEB".to_string()));
+    client.insert(
+        "clientVersion".to_string(),
+        Value::String(INNERTUBE_CLIENT_VERSION.to_string()),
+    );
+    client.insert("hl".to_string(), Value::String(locale.hl.clone()));
+    if let Some(gl) = &locale.gl {
+        client.insert("gl".to_string(), Value::String(gl.clone()));
+    }
+    client.insert(
+        "utcOffsetMinutes".to_string(),
+        Value::Number(locale.utc_offset_minutes.into()),
+    );
+    serde_json::json!({ "client": Value::Object(client) })
+}
+
+pub(crate) fn accept_language_header(hl: &str) -> String {
+    match hl {
+        "es-419" => "es-419,es;q=0.9".to_string(),
+        "es" => "es-ES,es;q=0.9".to_string(),
+        "en" => "en-US,en;q=0.9".to_string(),
+        "pt" => "pt-BR,pt;q=0.9".to_string(),
+        other => {
+            if let Some((lang, _)) = other.split_once('-') {
+                format!("{other},{lang};q=0.9")
+            } else {
+                format!("{other};q=0.9")
+            }
+        }
+    }
+}
+
 pub struct InnerTubeClient {
     client: reqwest::Client,
     session: Arc<RwLock<AuthSession>>,
     visitor_data: Arc<RwLock<String>>,
+    detected_country: Arc<RwLock<Option<String>>>,
     bot_detected: Arc<AtomicBool>,
     incognito: Arc<AtomicBool>,
     watch_cache: Arc<RwLock<HashMap<String, (Instant, Arc<WatchDetails>)>>>,
@@ -241,6 +413,7 @@ impl InnerTubeClient {
             client,
             session,
             visitor_data: Arc::new(RwLock::new(initial_vd)),
+            detected_country: Arc::new(RwLock::new(None)),
             bot_detected: Arc::new(AtomicBool::new(false)),
             incognito: Arc::new(AtomicBool::new(false)),
             watch_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -371,6 +544,26 @@ impl InnerTubeClient {
                 }
             }
         }
+
+        if let Some(cc) = json_val
+            .get("topbar")
+            .and_then(|t| t.get("desktopTopbarRenderer"))
+            .and_then(|d| d.get("countryCode"))
+            .and_then(|c| c.as_str())
+        {
+            let trimmed = cc.trim();
+            if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let upper = trimmed.to_ascii_uppercase();
+                let changed = self.detected_country.read().await.as_deref() != Some(upper.as_str());
+                if changed {
+                    let mut lock = self.detected_country.write().await;
+                    if lock.as_deref() != Some(upper.as_str()) {
+                        eprintln!("[InnerTube] Detected YouTube region: {upper}");
+                        *lock = Some(upper);
+                    }
+                }
+            }
+        }
     }
 
     pub fn set_session(&self, new_session: AuthSession) {
@@ -413,18 +606,26 @@ impl InnerTubeClient {
         false
     }
 
-    async fn build_headers(&self) -> HeaderMap {
+    async fn resolve_locale(&self) -> ClientLocale {
+        let detected = self.detected_country.read().await.clone();
         if self.incognito.load(Ordering::Relaxed) {
-            return Self::build_public_headers();
+            return resolve_client_locale(None, detected.as_deref());
         }
+        let session = self.session.read().await;
+        resolve_client_locale(Some(&*session), detected.as_deref())
+    }
 
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STR));
-        headers.insert(ORIGIN, HeaderValue::from_static(YOUTUBE_ORIGIN));
-        headers.insert("X-Origin", HeaderValue::from_static(YOUTUBE_ORIGIN));
-        headers.insert("X-Goog-AuthUser", HeaderValue::from_static("0"));
-        headers.insert("X-Youtube-Client-Name", HeaderValue::from_static(INNERTUBE_CLIENT_NAME));
-        headers.insert("X-Youtube-Client-Version", HeaderValue::from_static(INNERTUBE_CLIENT_VERSION));
+    async fn resolve_public_locale(&self) -> ClientLocale {
+        let detected = self.detected_country.read().await.clone();
+        resolve_client_locale(None, detected.as_deref())
+    }
+
+    async fn build_headers(&self) -> HeaderMap {
+        let locale = self.resolve_locale().await;
+        let mut headers = Self::build_public_headers(&locale.hl);
+        if self.incognito.load(Ordering::Relaxed) {
+            return headers;
+        }
 
         let session = self.session.read().await;
         let cookie_str = session.cookie_header();
@@ -443,7 +644,7 @@ impl InnerTubeClient {
         headers
     }
 
-    fn build_public_headers() -> HeaderMap {
+    fn build_public_headers(hl: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STR));
         headers.insert(ORIGIN, HeaderValue::from_static(YOUTUBE_ORIGIN));
@@ -451,19 +652,21 @@ impl InnerTubeClient {
         headers.insert("X-Goog-AuthUser", HeaderValue::from_static("0"));
         headers.insert("X-Youtube-Client-Name", HeaderValue::from_static(INNERTUBE_CLIENT_NAME));
         headers.insert("X-Youtube-Client-Version", HeaderValue::from_static(INNERTUBE_CLIENT_VERSION));
+        if let Ok(al) = HeaderValue::from_str(&accept_language_header(hl)) {
+            headers.insert(ACCEPT_LANGUAGE, al);
+        }
         headers
     }
 
-    fn innertube_context() -> Value {
-        serde_json::json!({
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": INNERTUBE_CLIENT_VERSION,
-                "hl": "es",
-                "gl": "ES",
-                "utcOffsetMinutes": 0
-            }
-        })
+    async fn innertube_context(&self) -> Value {
+        let locale = self.resolve_locale().await;
+        build_web_context_for_locale(&locale)
+    }
+
+    #[allow(dead_code)]
+    async fn public_innertube_context(&self) -> Value {
+        let locale = self.resolve_public_locale().await;
+        build_web_context_for_locale(&locale)
     }
 
     // =========================================================================
@@ -694,10 +897,32 @@ impl InnerTubeClient {
                 .unwrap_or("")
                 .to_string();
 
-            let duration_str = vm.get("contentImage")
+            let overlays = vm.get("contentImage")
                 .and_then(|ci| ci.get("thumbnailViewModel"))
                 .and_then(|tv| tv.get("overlays"))
-                .and_then(|arr| arr.as_array())
+                .and_then(|arr| arr.as_array());
+
+            let badge_style_is_live = overlays
+                .map(|arr| {
+                    arr.iter().any(|o| {
+                        o.get("thumbnailBottomOverlayViewModel")
+                            .or_else(|| o.get("thumbnailOverlayBadgeViewModel"))
+                            .and_then(|bo| bo.get("badges"))
+                            .and_then(|b_arr| b_arr.as_array())
+                            .map(|b_arr| {
+                                b_arr.iter().any(|b| {
+                                    b.get("thumbnailBadgeViewModel")
+                                        .and_then(|tb| tb.get("badgeStyle"))
+                                        .and_then(|s| s.as_str())
+                                        == Some("THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE")
+                                })
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+
+            let duration_str = overlays
                 .and_then(|arr| {
                     arr.iter().find_map(|o| {
                         o.get("thumbnailBottomOverlayViewModel")
@@ -737,7 +962,12 @@ impl InnerTubeClient {
                 thumbnail_url
             };
 
-            let is_live = duration_str.to_lowercase().contains("en vivo") || duration_str.to_lowercase().contains("live");
+            let dur_lower = duration_str.to_lowercase();
+            let is_live = badge_style_is_live
+                || dur_lower.contains("en vivo")
+                || dur_lower.contains("en directo")
+                || dur_lower.contains("ao vivo")
+                || dur_lower.contains("live");
 
             let mut parts: Vec<&str> = Vec::with_capacity(2);
             if !views_str.is_empty() {
@@ -959,19 +1189,19 @@ impl InnerTubeClient {
     /// Loads Home feed: uses FEwhat_to_watch when authenticated, or Trending as fallback
     pub async fn get_home_feed(&self) -> Result<Vec<VideoCard>, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/browse?prettyPrint=false");
-        let has_auth = self.session.read().await.is_authenticated();
+        let is_incognito = self.incognito.load(Ordering::Relaxed);
+        let has_auth = !is_incognito && self.session.read().await.is_authenticated();
 
         let mut videos = Vec::new();
         let mut next_token: Option<String> = None;
 
         if has_auth {
-            let body = serde_json::json!({
-                "context": Self::innertube_context(),
-                "browseId": "FEwhat_to_watch"
-            });
-
             for attempt in 0..2 {
                 let headers = self.build_headers().await;
+                let body = serde_json::json!({
+                    "context": self.innertube_context().await,
+                    "browseId": "FEwhat_to_watch"
+                });
                 if let Ok(resp) = self.client.post(&url).headers(headers).json(&body).send().await {
                     self.capture_set_cookies(resp.headers()).await;
                     if resp.status().is_success() {
@@ -990,13 +1220,14 @@ impl InnerTubeClient {
 
         // Fallback if unauthenticated or if FEwhat_to_watch returned 0 items (e.g. history off or stale cookies)
         if videos.is_empty() {
-            let public_headers = Self::build_public_headers();
+            let public_locale = self.resolve_public_locale().await;
+            let public_headers = Self::build_public_headers(&public_locale.hl);
             // YouTube's official Trending/Popular feed ID (FEtrending returns HTTP 400 in modern InnerTube)
             let fallback_body = serde_json::json!({
-                "context": Self::innertube_context(),
+                "context": build_web_context_for_locale(&public_locale),
                 "browseId": "UC4R8DWoMoI7CAwX8_LjQHig"
             });
-            if let Ok(r) = self.client.post(&url).headers(public_headers.clone()).json(&fallback_body).send().await {
+            if let Ok(r) = self.client.post(&url).headers(public_headers).json(&fallback_body).send().await {
                 if r.status().is_success() {
                     if let Ok(val) = Self::resp_simd_json(r).await {
                         self.capture_visitor_data(&val).await;
@@ -1021,16 +1252,16 @@ impl InnerTubeClient {
 
     pub async fn get_history(&self) -> Result<Vec<VideoCard>, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/browse?prettyPrint=false");
-        let body = serde_json::json!({
-            "context": Self::innertube_context(),
-            "browseId": "FEhistory"
-        });
 
         let mut videos = Vec::new();
         let mut next_token: Option<String> = None;
         let mut was_logged_in = false;
         for attempt in 0..2 {
             let headers = self.build_headers().await;
+            let body = serde_json::json!({
+                "context": self.innertube_context().await,
+                "browseId": "FEhistory"
+            });
             let resp = self.client.post(&url).headers(headers).json(&body).send().await?;
             self.capture_set_cookies(resp.headers()).await;
             let json_val: Value = Self::resp_simd_json(resp).await?;
@@ -1082,7 +1313,7 @@ impl InnerTubeClient {
         let player_url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/player?prettyPrint=false");
         let headers = self.build_headers().await;
         let body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context().await,
             "videoId": video_id
         });
 
@@ -1191,16 +1422,16 @@ impl InnerTubeClient {
     /// Loads Subscriptions feed (FEsubscriptions) for the authenticated user
     pub async fn get_subscriptions_feed(&self) -> Result<Vec<VideoCard>, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/browse?prettyPrint=false");
-        let body = serde_json::json!({
-            "context": Self::innertube_context(),
-            "browseId": "FEsubscriptions"
-        });
 
         let mut videos = Vec::new();
         let mut next_token: Option<String> = None;
         let mut was_logged_in = false;
         for attempt in 0..2 {
             let headers = self.build_headers().await;
+            let body = serde_json::json!({
+                "context": self.innertube_context().await,
+                "browseId": "FEsubscriptions"
+            });
             let resp = self.client.post(&url).headers(headers).json(&body).send().await?;
             self.capture_set_cookies(resp.headers()).await;
             let json_val: Value = Self::resp_simd_json(resp).await?;
@@ -1226,14 +1457,14 @@ impl InnerTubeClient {
     /// Loads user playlists / library feed (FEplaylist_aggregation / FElibrary)
     pub async fn get_playlists_feed(&self) -> Result<Vec<VideoCard>, Box<dyn std::error::Error + Send + Sync>> {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/browse?prettyPrint=false");
-        let body = serde_json::json!({
-            "context": Self::innertube_context(),
-            "browseId": "FEplaylist_aggregation"
-        });
 
         let mut videos = Vec::new();
         for attempt in 0..2 {
             let headers = self.build_headers().await;
+            let body = serde_json::json!({
+                "context": self.innertube_context().await,
+                "browseId": "FEplaylist_aggregation"
+            });
             let resp = self.client.post(&url).headers(headers).json(&body).send().await?;
             self.capture_set_cookies(resp.headers()).await;
             let json_val: Value = Self::resp_simd_json(resp).await?;
@@ -1248,7 +1479,7 @@ impl InnerTubeClient {
         if videos.is_empty() {
             // Fallback to FElibrary
             let body = serde_json::json!({
-                "context": Self::innertube_context(),
+                "context": self.innertube_context().await,
                 "browseId": "FElibrary"
             });
             let headers = self.build_headers().await;
@@ -1353,6 +1584,140 @@ impl InnerTubeClient {
         (avatar_url, user_name)
     }
 
+    /// Extracts subscribed channels (with live / new-content badges) from a `/guide` response.
+    pub fn extract_guide_subscriptions(json_val: &Value) -> Vec<SubscribedChannel> {
+        let mut channels = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        fn parse_entry(
+            entry: &Value,
+            channels: &mut Vec<SubscribedChannel>,
+            seen: &mut std::collections::HashSet<String>,
+        ) {
+            let Some(channel_id) = entry
+                .get("navigationEndpoint")
+                .and_then(|n| n.get("browseEndpoint"))
+                .and_then(|b| b.get("browseId"))
+                .and_then(|s| s.as_str())
+            else {
+                return;
+            };
+            if channel_id.is_empty() || channel_id.starts_with("FE") || !seen.insert(channel_id.to_string()) {
+                return;
+            }
+
+            let title = entry
+                .get("formattedTitle")
+                .and_then(|ft| {
+                    ft.get("simpleText").and_then(|s| s.as_str()).or_else(|| {
+                        ft.get("runs")
+                            .and_then(|r| r.as_array())
+                            .and_then(|arr| arr.first())
+                            .and_then(|f| f.get("text"))
+                            .and_then(|s| s.as_str())
+                    })
+                })
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                return;
+            }
+
+            let avatar_url = entry
+                .get("thumbnail")
+                .and_then(|t| t.get("thumbnails"))
+                .and_then(|arr| arr.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .filter(|item| item.get("width").and_then(|w| w.as_u64()).map(|w| w <= 100).unwrap_or(false))
+                        .last()
+                        .or_else(|| arr.first())
+                })
+                .and_then(|t| t.get("url"))
+                .and_then(|s| s.as_str())
+                .map(|u| {
+                    if u.starts_with("//") {
+                        format!("https:{u}")
+                    } else {
+                        u.to_string()
+                    }
+                })
+                .unwrap_or_default();
+
+            let is_live = entry
+                .get("badges")
+                .and_then(|b| b.get("liveBroadcasting"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let has_new_content = entry
+                .get("presentationStyle")
+                .and_then(|s| s.as_str())
+                .map(|s| s == "GUIDE_ENTRY_PRESENTATION_STYLE_NEW_CONTENT")
+                .unwrap_or(false);
+
+            channels.push(SubscribedChannel {
+                channel_id: channel_id.to_string(),
+                title,
+                avatar_url,
+                has_new_content,
+                is_live,
+            });
+        }
+
+        fn walk_items(
+            items: &[Value],
+            channels: &mut Vec<SubscribedChannel>,
+            seen: &mut std::collections::HashSet<String>,
+        ) {
+            for item in items {
+                if let Some(entry) = item.get("guideEntryRenderer") {
+                    parse_entry(entry, channels, seen);
+                }
+                if let Some(collapsible) = item.get("guideCollapsibleEntryRenderer") {
+                    if let Some(exp) = collapsible.get("expandableItems").and_then(|a| a.as_array()) {
+                        walk_items(exp, channels, seen);
+                    }
+                }
+            }
+        }
+
+        if let Some(sections) = json_val.get("items").and_then(|a| a.as_array()) {
+            for section in sections {
+                if let Some(sub_sec) = section.get("guideSubscriptionsSectionRenderer") {
+                    if let Some(items) = sub_sec.get("items").and_then(|a| a.as_array()) {
+                        walk_items(items, &mut channels, &mut seen);
+                    }
+                }
+            }
+        }
+
+        channels
+    }
+
+    /// Fetches the authenticated user's subscribed channels for the left sidebar.
+    pub async fn get_subscribed_channels(&self) -> Vec<SubscribedChannel> {
+        if self.incognito.load(Ordering::Relaxed) || !self.session.read().await.is_authenticated() {
+            return Vec::new();
+        }
+        let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/guide?prettyPrint=false");
+        let headers = self.build_headers().await;
+        let body = serde_json::json!({
+            "context": self.innertube_context().await
+        });
+        if let Ok(resp) = self.client.post(&url).headers(headers).json(&body).send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = Self::resp_simd_json(resp).await {
+                    if Self::is_response_logged_in(&val) {
+                        return Self::extract_guide_subscriptions(&val);
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// Fetches the authenticated user's profile info (avatar URL and display name)
     pub async fn get_user_profile(&self) -> (Option<String>, Option<String>) {
         let has_auth = self.session.read().await.is_authenticated();
@@ -1362,7 +1727,7 @@ impl InnerTubeClient {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/guide?prettyPrint=false");
         let headers = self.build_headers().await;
         let body = serde_json::json!({
-            "context": Self::innertube_context()
+            "context": self.innertube_context().await
         });
         if let Ok(resp) = self.client.post(&url).headers(headers).json(&body).send().await {
             if resp.status().is_success() {
@@ -1461,10 +1826,24 @@ impl InnerTubeClient {
             return Vec::new();
         }
 
+        let locale = self.resolve_locale().await;
         let encoded_query = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
-        let url = format!("https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&q={encoded_query}");
+        let encoded_hl = url::form_urlencoded::byte_serialize(locale.hl.as_bytes()).collect::<String>();
+        let gl_param = locale
+            .gl
+            .as_deref()
+            .map(|cc| format!("&gl={cc}"))
+            .unwrap_or_default();
+        let url = format!(
+            "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&hl={encoded_hl}{gl_param}&q={encoded_query}"
+        );
 
-        if let Ok(resp) = self.client.get(&url).header(USER_AGENT, USER_AGENT_STR).send().await {
+        let req = self
+            .client
+            .get(&url)
+            .header(USER_AGENT, USER_AGENT_STR)
+            .header(ACCEPT_LANGUAGE, accept_language_header(&locale.hl));
+        if let Ok(resp) = req.send().await {
             if let Ok(text) = resp.text().await {
                 // Returns JSONP format: window.google.ac.h(["query",[["sugg1",0],["sugg2",0]...]])
                 if let Some(start) = text.find('(') {
@@ -1491,7 +1870,7 @@ impl InnerTubeClient {
         let headers = self.build_headers().await;
 
         let body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context().await,
             "query": query
         });
 
@@ -1566,7 +1945,7 @@ impl InnerTubeClient {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false");
         let headers = self.build_headers().await;
         let body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context().await,
             "continuation": token
         });
 
@@ -1599,6 +1978,7 @@ impl InnerTubeClient {
             }
         }
 
+        let locale = self.resolve_locale().await;
         let headers = self.build_headers().await;
         let visitor_data = self.visitor_data.read().await.clone();
         let is_bot = self.bot_detected.load(Ordering::Relaxed);
@@ -1606,7 +1986,7 @@ impl InnerTubeClient {
         // Fetch dislikes (and fallback likes count) concurrently in background with a tight timeout
         let next_url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/next?prettyPrint=false");
         let next_body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": build_web_context_for_locale(&locale),
             "videoId": video_id
         });
 
@@ -1621,10 +2001,12 @@ impl InnerTubeClient {
             "userAgent": visionos_ua,
             "osName": "visionOS",
             "osVersion": "26.5.23O471",
-            "hl": "es",
-            "gl": "ES",
-            "utcOffsetMinutes": 0
+            "hl": locale.hl,
+            "utcOffsetMinutes": locale.utc_offset_minutes
         });
+        if let Some(gl) = &locale.gl {
+            client_obj["gl"] = Value::String(gl.clone());
+        }
         if !visitor_data.is_empty() {
             client_obj["visitorData"] = Value::String(visitor_data.clone());
         }
@@ -1641,6 +2023,9 @@ impl InnerTubeClient {
         player_headers.insert(ORIGIN, HeaderValue::from_static(YOUTUBE_ORIGIN));
         player_headers.insert("X-Youtube-Client-Name", HeaderValue::from_static("101"));
         player_headers.insert("X-Youtube-Client-Version", HeaderValue::from_static("1.02"));
+        if let Ok(al) = HeaderValue::from_str(&accept_language_header(&locale.hl)) {
+            player_headers.insert(ACCEPT_LANGUAGE, al);
+        }
         if !visitor_data.is_empty() {
             if let Ok(hv) = HeaderValue::from_str(&visitor_data) {
                 player_headers.insert("X-Goog-Visitor-Id", hv);
@@ -2091,6 +2476,178 @@ impl InnerTubeClient {
             self.watch_cache.write().await.insert(video_id.to_string(), (Instant::now(), Arc::clone(&details)));
         }
         Ok(details)
+    }
+
+    /// Resolves a lightweight 360p/480p stream + duration for card hover previews.
+    pub async fn get_hover_preview_stream(&self, video_id: &str) -> Option<(String, Option<String>, f64)> {
+        if video_id.is_empty() || self.bot_detected.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        {
+            let cache = self.watch_cache.read().await;
+            if let Some((inserted, details)) = cache.get(video_id) {
+                if !details.is_live && inserted.elapsed() < Duration::from_secs(3600) {
+                    let v_stream = details
+                        .video_streams
+                        .iter()
+                        .filter(|s| (240..=480).contains(&s.height))
+                        .min_by_key(|s| s.height)
+                        .or_else(|| details.video_streams.iter().min_by_key(|s| s.height));
+                    if let Some(vs) = v_stream {
+                        let a_url = details
+                            .audio_streams
+                            .iter()
+                            .filter(|a| a.is_default_audio)
+                            .min_by_key(|a| a.bitrate)
+                            .or_else(|| details.audio_streams.iter().min_by_key(|a| a.bitrate))
+                            .map(|a| a.url.clone());
+                        let dur = vs.approx_duration_ms as f64 / 1000.0;
+                        return Some((vs.url.clone(), a_url, dur));
+                    }
+                }
+            }
+        }
+
+        let locale = self.resolve_locale().await;
+        let headers = self.build_headers().await;
+        let visitor_data = self.visitor_data.read().await.clone();
+
+        let player_url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/player?prettyPrint=false");
+        let visionos_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+        let mut client_obj = serde_json::json!({
+            "clientName": "VISIONOS",
+            "clientVersion": "1.02",
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice17,1",
+            "userAgent": visionos_ua,
+            "osName": "visionOS",
+            "osVersion": "26.5.23O471",
+            "hl": locale.hl,
+            "utcOffsetMinutes": locale.utc_offset_minutes
+        });
+        if let Some(gl) = &locale.gl {
+            client_obj["gl"] = Value::String(gl.clone());
+        }
+        if !visitor_data.is_empty() {
+            client_obj["visitorData"] = Value::String(visitor_data.clone());
+        }
+
+        let player_body = serde_json::json!({
+            "context": { "client": client_obj },
+            "videoId": video_id
+        });
+
+        let mut player_headers = HeaderMap::new();
+        player_headers.insert(USER_AGENT, HeaderValue::from_static(visionos_ua));
+        player_headers.insert(ORIGIN, HeaderValue::from_static(YOUTUBE_ORIGIN));
+        player_headers.insert("X-Youtube-Client-Name", HeaderValue::from_static("101"));
+        player_headers.insert("X-Youtube-Client-Version", HeaderValue::from_static("1.02"));
+        if let Ok(al) = HeaderValue::from_str(&accept_language_header(&locale.hl)) {
+            player_headers.insert(ACCEPT_LANGUAGE, al);
+        }
+        if !visitor_data.is_empty() {
+            if let Ok(hv) = HeaderValue::from_str(&visitor_data) {
+                player_headers.insert("X-Goog-Visitor-Id", hv);
+            }
+        }
+        if let Some(cookie) = headers.get(reqwest::header::COOKIE) {
+            player_headers.insert(reqwest::header::COOKIE, cookie.clone());
+        }
+
+        let player_json = Self::post_json_timed(
+            &self.client,
+            &player_url,
+            player_headers,
+            &player_body,
+            Duration::from_secs(4),
+        )
+        .await
+        .ok()?;
+
+        let status = player_json
+            .get("playabilityStatus")
+            .and_then(|p| p.get("status"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        if status == "LOGIN_REQUIRED" || status == "UNPLAYABLE" || status == "ERROR" {
+            return None;
+        }
+
+        let duration_secs = player_json
+            .get("videoDetails")
+            .and_then(|vd| vd.get("lengthSeconds"))
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+            .unwrap_or(0.0);
+
+        let streaming_data = player_json.get("streamingData")?;
+
+        // 1. Prefer lightweight muxed stream (itag 18 / 360p MP4) so only 1 HTTP stream is opened
+        if let Some(formats) = streaming_data.get("formats").and_then(|v| v.as_array()) {
+            let preferred = formats
+                .iter()
+                .find(|f| {
+                    f.get("itag").and_then(|v| v.as_u64()) == Some(18)
+                        && f.get("url").and_then(|v| v.as_str()).is_some_and(|u| !u.is_empty())
+                })
+                .or_else(|| {
+                    formats.iter().find(|f| {
+                        f.get("url").and_then(|v| v.as_str()).is_some_and(|u| !u.is_empty())
+                    })
+                });
+            if let Some(fmt) = preferred {
+                if let Some(u) = fmt.get("url").and_then(|v| v.as_str()) {
+                    return Some((u.to_string(), None, duration_secs));
+                }
+            }
+        }
+
+        // 2. Fall back to lightweight adaptive video (240p..480p) + lowest-bitrate default audio
+        if let Some(adaptive) = streaming_data.get("adaptiveFormats").and_then(|v| v.as_array()) {
+            let mut best_video: Option<(u64, u64, String)> = None;
+            let mut best_audio: Option<(bool, u64, String)> = None;
+
+            for fmt in adaptive {
+                let url = fmt.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if url.is_empty() {
+                    continue;
+                }
+                let mime = fmt.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+                let bitrate = fmt.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+                if mime.starts_with("video/") {
+                    let h = fmt.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let tier = if (240..=480).contains(&h) { 0 } else if h > 0 && h < 240 { 1 } else { 2 };
+                    let key = (tier, h);
+                    if best_video.as_ref().is_none_or(|(bt, bh, _)| key < (*bt, *bh)) {
+                        best_video = Some((tier, h, url.to_string()));
+                    }
+                } else if mime.starts_with("audio/") {
+                    let is_def = fmt
+                        .get("audioTrack")
+                        .and_then(|at| at.get("audioIsDefault"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let rank = (!is_def, bitrate);
+                    if best_audio.as_ref().is_none_or(|(bd, bb, _)| rank < (!*bd, *bb)) {
+                        best_audio = Some((is_def, bitrate, url.to_string()));
+                    }
+                }
+            }
+
+            if let Some((_, _, v_url)) = best_video {
+                return Some((v_url, best_audio.map(|(_, _, a)| a), duration_secs));
+            }
+        }
+
+        // 3. HLS fallback for live streams
+        if let Some(hls) = streaming_data.get("hlsManifestUrl").and_then(|v| v.as_str()) {
+            if !hls.is_empty() {
+                return Some((hls.to_string(), None, duration_secs));
+            }
+        }
+
+        None
     }
 
     pub fn find_ytdlp_binary_pub() -> std::path::PathBuf {
@@ -3125,7 +3682,7 @@ impl InnerTubeClient {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/next?prettyPrint=false");
         let headers = self.build_headers().await;
         let body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context().await,
             "continuation": token
         });
 
@@ -3228,7 +3785,7 @@ impl InnerTubeClient {
         let headers = self.build_headers().await;
 
         let body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context().await,
             "browseId": channel_id
         });
 
@@ -3239,6 +3796,7 @@ impl InnerTubeClient {
             .await?;
 
         let json_val: Value = Self::resp_simd_json(resp).await?;
+        self.capture_visitor_data(&json_val).await;
 
         let header = json_val.get("header")
             .and_then(|h| h.get("c4TabbedHeaderRenderer").or_else(|| h.get("pageHeaderRenderer")));
@@ -3338,7 +3896,7 @@ impl InnerTubeClient {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/subscription/subscribe?prettyPrint=false");
         let headers = self.build_headers().await;
         let body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context().await,
             "channelIds": [channel_id]
         });
         let resp = self.client.post(&url).headers(headers).json(&body).send().await?;
@@ -3352,7 +3910,7 @@ impl InnerTubeClient {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/subscription/unsubscribe?prettyPrint=false");
         let headers = self.build_headers().await;
         let body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context().await,
             "channelIds": [channel_id]
         });
         let resp = self.client.post(&url).headers(headers).json(&body).send().await?;
@@ -3366,7 +3924,7 @@ impl InnerTubeClient {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/like/like?prettyPrint=false");
         let headers = self.build_headers().await;
         let body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context().await,
             "target": {
                 "videoId": video_id
             }
@@ -3382,7 +3940,7 @@ impl InnerTubeClient {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/like/dislike?prettyPrint=false");
         let headers = self.build_headers().await;
         let body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context().await,
             "target": {
                 "videoId": video_id
             }
@@ -3398,7 +3956,7 @@ impl InnerTubeClient {
         let url = format!("{YOUTUBE_ORIGIN}/youtubei/v1/like/removelike?prettyPrint=false");
         let headers = self.build_headers().await;
         let body = serde_json::json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context().await,
             "target": {
                 "videoId": video_id
             }
@@ -3408,5 +3966,221 @@ impl InnerTubeClient {
             return Err(format!("Remove like failed with HTTP {}", resp.status()).into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posix_locale_maps_to_youtube_hl() {
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("es_AR.UTF-8", None).as_deref(),
+            Some("es-419")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("es_UY.UTF-8", None).as_deref(),
+            Some("es-419")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("es_ES.UTF-8", None).as_deref(),
+            Some("es")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("es", Some("ES")).as_deref(),
+            Some("es")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("es", Some("AR")).as_deref(),
+            Some("es-419")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("es", None).as_deref(),
+            Some("es-419")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("pt_BR.UTF-8", None).as_deref(),
+            Some("pt")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("pt_PT.UTF-8", None).as_deref(),
+            Some("pt-PT")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("zh_TW.UTF-8", None).as_deref(),
+            Some("zh-TW")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("zh_CN.UTF-8", None).as_deref(),
+            Some("zh-CN")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("en_US.UTF-8", None).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            parse_posix_locale_to_youtube_hl("en_GB.UTF-8", None).as_deref(),
+            Some("en-GB")
+        );
+        assert_eq!(parse_posix_locale_to_youtube_hl("C", None), None);
+        assert_eq!(parse_posix_locale_to_youtube_hl("POSIX", None), None);
+    }
+
+    #[test]
+    fn web_context_omits_gl_unless_explicit() {
+        let ip_default = ClientLocale {
+            hl: "es-419".to_string(),
+            gl: None,
+            utc_offset_minutes: -180,
+        };
+        let ctx_default = build_web_context_for_locale(&ip_default);
+        let client_default = ctx_default.get("client").and_then(|v| v.as_object()).unwrap();
+        assert!(!client_default.contains_key("gl"));
+        assert_eq!(client_default.get("hl").and_then(|v| v.as_str()), Some("es-419"));
+        assert_eq!(
+            client_default.get("utcOffsetMinutes").and_then(|v| v.as_i64()),
+            Some(-180)
+        );
+
+        let override_uy = ClientLocale {
+            hl: "es-419".to_string(),
+            gl: Some("UY".to_string()),
+            utc_offset_minutes: -180,
+        };
+        let ctx_override = build_web_context_for_locale(&override_uy);
+        let client_override = ctx_override.get("client").and_then(|v| v.as_object()).unwrap();
+        assert_eq!(client_override.get("gl").and_then(|v| v.as_str()), Some("UY"));
+    }
+
+    #[test]
+    fn resolve_client_locale_respects_pref_overrides_without_defaulting_gl() {
+        let mut session_with_pref = AuthSession::new();
+        session_with_pref.set_cookie("PREF", "hl=pt-PT&gl=UY");
+        let resolved = resolve_client_locale(Some(&session_with_pref), Some("AR"));
+        assert_eq!(resolved.hl, "pt-PT");
+        assert_eq!(resolved.gl.as_deref(), Some("UY"));
+
+        let mut session_no_gl = AuthSession::new();
+        session_no_gl.set_cookie("PREF", "tz=America.Buenos_Aires&f6=40000000");
+        let resolved_no_gl = resolve_client_locale(Some(&session_no_gl), Some("AR"));
+        assert_eq!(resolved_no_gl.gl, None);
+    }
+
+    #[test]
+    fn lockup_live_badge_detects_style_and_multilingual_labels() {
+        let make_lockup = |text: &str, badge_style: Option<&str>| {
+            let mut tb = serde_json::json!({ "text": text });
+            if let Some(style) = badge_style {
+                tb["badgeStyle"] = Value::String(style.to_string());
+            }
+            serde_json::json!({
+                "lockupViewModel": {
+                    "contentId": "dQw4w9WgXcQ",
+                    "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                    "metadata": {
+                        "lockupMetadataViewModel": {
+                            "title": { "content": "Test stream" }
+                        }
+                    },
+                    "contentImage": {
+                        "thumbnailViewModel": {
+                            "overlays": [{
+                                "thumbnailBottomOverlayViewModel": {
+                                    "badges": [{
+                                        "thumbnailBadgeViewModel": tb
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            })
+        };
+
+        let styled = InnerTubeClient::parse_video_card(&make_lockup(
+            "DIRECT",
+            Some("THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"),
+        ))
+        .unwrap();
+        assert!(styled.is_live);
+
+        for label in ["EN DIRECTO", "EN VIVO", "LIVE"] {
+            let card = InnerTubeClient::parse_video_card(&make_lockup(label, None)).unwrap();
+            assert!(card.is_live, "expected is_live=true for label {label}");
+        }
+
+        let vod = InnerTubeClient::parse_video_card(&make_lockup("12:34", None)).unwrap();
+        assert!(!vod.is_live);
+    }
+
+    #[test]
+    fn extract_guide_subscriptions_parses_live_new_and_collapsible_channels() {
+        let payload = serde_json::json!({
+            "items": [
+                {
+                    "guideSubscriptionsSectionRenderer": {
+                        "items": [
+                            {
+                                "guideEntryRenderer": {
+                                    "formattedTitle": { "simpleText": "Canal En Vivo" },
+                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_LIVE_1" } },
+                                    "thumbnail": { "thumbnails": [{ "url": "//yt3.ggpht.com/a1.jpg", "width": 88 }] },
+                                    "badges": { "liveBroadcasting": true },
+                                    "presentationStyle": "GUIDE_ENTRY_PRESENTATION_STYLE_NONE"
+                                }
+                            },
+                            {
+                                "guideEntryRenderer": {
+                                    "formattedTitle": { "runs": [{ "text": "Canal Nuevo Video" }] },
+                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_NEW_2" } },
+                                    "thumbnail": { "thumbnails": [{ "url": "https://yt3.ggpht.com/a2.jpg", "width": 88 }] },
+                                    "presentationStyle": "GUIDE_ENTRY_PRESENTATION_STYLE_NEW_CONTENT"
+                                }
+                            },
+                            {
+                                "guideCollapsibleEntryRenderer": {
+                                    "expandableItems": [
+                                        {
+                                            "guideEntryRenderer": {
+                                                "formattedTitle": { "simpleText": "Canal Colapsado" },
+                                                "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_COLL_3" } },
+                                                "thumbnail": { "thumbnails": [{ "url": "https://yt3.ggpht.com/a3.jpg", "width": 88 }] }
+                                            }
+                                        },
+                                        {
+                                            "guideEntryRenderer": {
+                                                "formattedTitle": { "simpleText": "Canal Duplicado" },
+                                                "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_LIVE_1" } }
+                                            }
+                                        }
+                                    ]
+                                }
+                            },
+                            {
+                                "guideEntryRenderer": {
+                                    "formattedTitle": { "simpleText": "Todos los canales" },
+                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "FEchannels" } }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let subs = InnerTubeClient::extract_guide_subscriptions(&payload);
+        assert_eq!(subs.len(), 3);
+        assert_eq!(subs[0].channel_id, "UC_LIVE_1");
+        assert!(subs[0].is_live);
+        assert!(!subs[0].has_new_content);
+        assert_eq!(subs[0].avatar_url, "https://yt3.ggpht.com/a1.jpg");
+
+        assert_eq!(subs[1].channel_id, "UC_NEW_2");
+        assert!(!subs[1].is_live);
+        assert!(subs[1].has_new_content);
+
+        assert_eq!(subs[2].channel_id, "UC_COLL_3");
+        assert_eq!(subs[2].title, "Canal Colapsado");
     }
 }

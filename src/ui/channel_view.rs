@@ -15,11 +15,17 @@ pub fn view_channel_page<'a, Message: Clone + 'static>(
     window_width: f32,
     card_style: crate::config::CardStyle,
     home_columns: crate::config::GridColumnsConfig,
+    hovered_card: Option<(&'a str, f32)>,
+    card_tints: &'a std::collections::HashMap<String, iced::Color>,
     on_select_tab: impl Fn(usize) -> Message + Copy + 'static,
     on_toggle_subscribe: Message,
     on_open_video: impl Fn(String) -> Message + Copy + 'static,
     on_open_video_new_tab: impl Fn(String) -> Message + Copy + 'static,
     on_open_channel: impl Fn(String) -> Message + Copy + 'static,
+    on_hover_enter: impl Fn(String) -> Message + Copy + 'static,
+    on_hover_exit: impl Fn(String) -> Message + Copy + 'static,
+    on_toggle_hover_mute: Message,
+    on_hover_seek: impl Fn(f32) -> Message + Copy + 'static,
 ) -> Element<'a, Message> {
     let (chunk_size, thumb_height) = crate::ui::home_view::calculate_grid_layout(window_width, home_columns);
     let blur = blur_amount.clamp(0.0, 1.0);
@@ -137,6 +143,11 @@ pub fn view_channel_page<'a, Message: Clone + 'static>(
                 let blurred_thumb = blurred_cache.get(&video.thumbnail_url);
                 let avatar = thumbnail_cache.get(&video.channel_avatar);
                 let blurred_avatar = blurred_cache.get(&video.channel_avatar);
+                let hover_t = hovered_card
+                    .filter(|(id, _)| *id == video.video_id)
+                    .map(|(_, t)| t)
+                    .unwrap_or(0.0);
+                let card_tint = card_tints.get(&video.thumbnail_url).copied();
                 row_cards = row_cards.push(view_video_card(
                     video,
                     thumb,
@@ -146,9 +157,16 @@ pub fn view_channel_page<'a, Message: Clone + 'static>(
                     blur_amount,
                     thumb_height,
                     card_style,
+                    hover_t,
+                    card_tint,
+                    None,
                     on_open_video,
                     on_open_video_new_tab,
                     on_open_channel,
+                    on_hover_enter,
+                    on_hover_exit,
+                    on_toggle_hover_mute.clone(),
+                    on_hover_seek,
                 ));
             }
             for _ in chunk_len..chunk_size {

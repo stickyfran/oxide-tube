@@ -18,7 +18,9 @@ use live_chat::{ChatMessage, LiveChatManager};
 use player::WaylandZeroCopyPlayer;
 use power_manager::{PowerManager, PowerProfile};
 use ui::channel_view::view_channel_page;
-use ui::home_view::view_home_grid;
+use ui::home_view::{
+    view_home_grid, view_subscriptions_sidebar, HoverPreviewView, SUBSCRIPTIONS_SIDEBAR_WIDTH,
+};
 use ui::icons::{icon_check_circle, icon_play};
 use ui::osd_controls::OsdState;
 use ui::theme::*;
@@ -185,7 +187,7 @@ pub enum Message {
     ReloadFeed,
     HomeFeedLoaded(Result<Vec<VideoCard>, String>),
     ChatMessagesBatch(Vec<ChatMessage>),
-    ThumbnailDownloaded(String, image::Handle, Option<image::Handle>),
+    ThumbnailDownloaded(String, image::Handle, Option<image::Handle>, Option<iced::Color>),
     BlurredPosterReady(String, image::Handle),
     ThumbnailFailed(String),
     WatchScrolled(iced::widget::scrollable::Viewport),
@@ -225,6 +227,13 @@ pub enum Message {
     StartMainWindowResize(PipResizeEdge),
     ToggleCustomTitlebar,
     ToggleTabTwoRows,
+    ToggleSubscriptionsSidebar,
+    SubscribedChannelsLoaded(Vec<innertube::SubscribedChannel>),
+    CardHoverEnter(String),
+    CardHoverExit(String),
+    HoverPreviewStreamReady(String, Option<(String, Option<String>, f64)>),
+    ToggleHoverPreviewMute,
+    SeekHoverPreview(f32),
     SetAutoDeletePeriod(crate::config::AutoDeletePeriod),
     AutoDeleteFinished(usize, u64),
     AccountAvatarLoaded(String, image::Handle),
@@ -416,6 +425,19 @@ pub struct MitubApp {
     last_header_click: Option<std::time::Instant>,
     header_drag_pending: Option<(std::time::Instant, iced::Point)>,
     tab_drag: Option<TabDragState>,
+    subscribed_channels: Vec<innertube::SubscribedChannel>,
+    card_tints: HashMap<String, iced::Color>,
+    hovered_card_id: Option<String>,
+    hover_anim_card_id: Option<String>,
+    hover_started_at: Option<std::time::Instant>,
+    hover_anim_progress: f32,
+    hover_preview_requested_id: Option<String>,
+    hover_preview_player: Option<player::HoverPreviewPlayer>,
+    hover_preview_video_id: Option<String>,
+    hover_preview_muted: bool,
+    hover_preview_frame: Option<image::Handle>,
+    hover_preview_pos: f64,
+    hover_preview_dur: f64,
 }
 
 fn unix_now() -> i64 {
@@ -1799,6 +1821,19 @@ impl MitubApp {
             last_header_click: None,
             header_drag_pending: None,
             tab_drag: None,
+            subscribed_channels: Vec::new(),
+            card_tints: HashMap::new(),
+            hovered_card_id: None,
+            hover_anim_card_id: None,
+            hover_started_at: None,
+            hover_anim_progress: 0.0,
+            hover_preview_requested_id: None,
+            hover_preview_player: None,
+            hover_preview_video_id: None,
+            hover_preview_muted: true,
+            hover_preview_frame: None,
+            hover_preview_pos: 0.0,
+            hover_preview_dur: 0.0,
         };
 
         // Initial tasks: fetch home feed & bind Wayland window pointers
@@ -1907,7 +1942,17 @@ impl MitubApp {
             Task::none()
         };
 
-        let mut initial_tasks = vec![open_task, home_task, handle_task, profile_task, auth_task, cache_task, auto_delete_task];
+        let it_subs = innertube.clone();
+        let subs_sidebar_task = if app.config.show_subscriptions_sidebar {
+            Task::perform(
+                async move { it_subs.get_subscribed_channels().await },
+                Message::SubscribedChannelsLoaded,
+            )
+        } else {
+            Task::none()
+        };
+
+        let mut initial_tasks = vec![open_task, home_task, handle_task, profile_task, auth_task, cache_task, auto_delete_task, subs_sidebar_task];
         if let Some(cached_avatar) = &app.config.cached_avatar_url {
             let it = innertube.clone();
             let url = cached_avatar.clone();
@@ -2320,6 +2365,80 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
     }
 }
 
+    fn compute_thumbnail_tint(rgba: &image_crate::RgbaImage) -> Option<iced::Color> {
+        let raw = rgba.as_raw();
+        if raw.len() < 64 {
+            return None;
+        }
+        let mut r_sum: u64 = 0;
+        let mut g_sum: u64 = 0;
+        let mut b_sum: u64 = 0;
+        let mut count: u64 = 0;
+
+        let mut all_r: u64 = 0;
+        let mut all_g: u64 = 0;
+        let mut all_b: u64 = 0;
+        let mut all_count: u64 = 0;
+
+        // Sample every 16th pixel (~4000 samples on 360x202)
+        for chunk in raw.chunks_exact(4).step_by(16) {
+            if chunk[3] < 128 {
+                continue;
+            }
+            let r = chunk[0] as u64;
+            let g = chunk[1] as u64;
+            let b = chunk[2] as u64;
+            all_r += r;
+            all_g += g;
+            all_b += b;
+            all_count += 1;
+
+            let sum = r + g + b;
+            if (45..=700).contains(&sum) {
+                r_sum += r;
+                g_sum += g;
+                b_sum += b;
+                count += 1;
+            }
+        }
+
+        let (avg_r, avg_g, avg_b) = if count > 0 {
+            (
+                r_sum as f32 / (count as f32 * 255.0),
+                g_sum as f32 / (count as f32 * 255.0),
+                b_sum as f32 / (count as f32 * 255.0),
+            )
+        } else if all_count > 0 {
+            (
+                all_r as f32 / (all_count as f32 * 255.0),
+                all_g as f32 / (all_count as f32 * 255.0),
+                all_b as f32 / (all_count as f32 * 255.0),
+            )
+        } else {
+            return None;
+        };
+
+        // Gently boost saturation/luminance so dark thumbnails still show a subtle YouTube-like ambient tint
+        let mean = (avg_r + avg_g + avg_b) / 3.0;
+        let boost = |c: f32| -> f32 {
+            let sat = mean + (c - mean) * 1.45;
+            sat.max(0.28).clamp(0.0, 1.0)
+        };
+        Some(iced::Color::from_rgb(boost(avg_r), boost(avg_g), boost(avg_b)))
+    }
+
+    fn stop_hover_preview(&mut self) {
+        if let Some(p) = self.hover_preview_player.take() {
+            p.stop();
+        }
+        self.hover_preview_video_id = None;
+        self.hover_preview_requested_id = None;
+        self.hover_preview_frame = None;
+        self.hover_preview_pos = 0.0;
+        self.hover_preview_dur = 0.0;
+        self.hover_preview_muted = true;
+    }
+
     fn queue_thumbnail_download(&mut self, url: &str) -> Option<Task<Message>> {
         self.queue_thumbnail_download_delayed(url, 0)
     }
@@ -2380,6 +2499,11 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                                 img
                             };
                             let mut rgba = processed.to_rgba8();
+                            let tint_color = if !is_square_avatar {
+                                Self::compute_thumbnail_tint(&rgba)
+                            } else {
+                                None
+                            };
                             if is_square_avatar {
                                 Self::apply_circular_mask(&mut rgba);
                             } else if card_style == crate::config::CardStyle::Squircle {
@@ -2390,9 +2514,9 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                             let (w, h) = rgba.dimensions();
                             drop(b);
                             let sharp_handle = image::Handle::from_rgba(w, h, rgba.into_raw());
-                            (sharp_handle, None)
+                            (sharp_handle, None, tint_color)
                         } else {
-                            (image::Handle::from_bytes(b), None)
+                            (image::Handle::from_bytes(b), None, None)
                         };
                         res
                     })
@@ -2404,8 +2528,8 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                 }
             },
             |(url, handles)| {
-                if let Some((sharp, blurred)) = handles {
-                    Message::ThumbnailDownloaded(url, sharp, blurred)
+                if let Some((sharp, blurred, tint)) = handles {
+                    Message::ThumbnailDownloaded(url, sharp, blurred, tint)
                 } else {
                     Message::ThumbnailFailed(url)
                 }
@@ -2922,6 +3046,53 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                     }
                 }
 
+                // Smooth card hover animation & hover-to-play preview dwell/frame polling
+                if self.hovered_card_id.is_some() {
+                    if self.hover_anim_progress < 1.0 {
+                        self.hover_anim_progress = (self.hover_anim_progress + 0.18).min(1.0);
+                    }
+                } else if self.hover_anim_progress > 0.0 {
+                    self.hover_anim_progress = (self.hover_anim_progress - 0.14).max(0.0);
+                    if self.hover_anim_progress <= 0.005 {
+                        self.hover_anim_progress = 0.0;
+                        self.hover_anim_card_id = None;
+                    }
+                }
+
+                let mut hover_preview_task = Task::none();
+                if matches!(self.current_view, ViewMode::Home) {
+                    if let (Some(vid), Some(started)) = (&self.hovered_card_id, self.hover_started_at) {
+                        if started.elapsed() >= std::time::Duration::from_millis(550)
+                            && self.hover_preview_requested_id.as_deref() != Some(vid.as_str())
+                        {
+                            let target_vid = vid.clone();
+                            self.hover_preview_requested_id = Some(target_vid.clone());
+                            let it = self.innertube.clone();
+                            hover_preview_task = Task::perform(
+                                async move {
+                                    let res = it.get_hover_preview_stream(&target_vid).await;
+                                    (target_vid, res)
+                                },
+                                |(id, res)| Message::HoverPreviewStreamReady(id, res),
+                            );
+                        }
+                    }
+                    if let Some(preview_player) = &self.hover_preview_player {
+                        if let Some(frame) = preview_player.latest_frame() {
+                            self.hover_preview_frame = Some(frame);
+                        }
+                        let (pos, dur) = preview_player.position_and_duration();
+                        self.hover_preview_pos = pos;
+                        if dur > 0.0 {
+                            self.hover_preview_dur = dur;
+                        }
+                    }
+                } else if self.hover_preview_player.is_some() || self.hovered_card_id.is_some() {
+                    self.hovered_card_id = None;
+                    self.hover_started_at = None;
+                    self.stop_hover_preview();
+                }
+
                 // Smooth illumination glow animation on click/focus
                 let target_glow = if self.search_input_focused { 1.0 } else { 0.0 };
                 if (self.search_focus_glow - target_glow).abs() > 0.005 {
@@ -3291,13 +3462,14 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                     self.tabs_scroll_reset_pending = false;
                     Task::batch([
                         base_task,
+                        hover_preview_task,
                         iced::widget::scrollable::scroll_to(
                             iced::widget::scrollable::Id::new("tabs_scrollable"),
                             iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
                         ),
                     ])
                 } else {
-                    base_task
+                    Task::batch([base_task, hover_preview_task])
                 }
             }
 
@@ -3356,6 +3528,9 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
             }
 
             Message::OpenVideo(video_id) => {
+                self.hovered_card_id = None;
+                self.hover_started_at = None;
+                self.stop_hover_preview();
                 crate::diagnostics::session_start(&video_id);
                 if self.pip_window_id.is_some() {
                     trigger_save_kwin_pip_position();
@@ -3929,6 +4104,9 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
             }
 
             Message::OpenChannel(channel_id) => {
+                self.hovered_card_id = None;
+                self.hover_started_at = None;
+                self.stop_hover_preview();
                 if channel_id.is_empty() {
                     return Task::none();
                 }
@@ -4057,6 +4235,9 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
             }
 
             Message::GoHome => {
+                self.hovered_card_id = None;
+                self.hover_started_at = None;
+                self.stop_hover_preview();
                 self.snapshot_current_playing_frame();
                 if let Some(details) = &self.watch_details {
                     if !details.video_streams.is_empty() {
@@ -4165,6 +4346,9 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
             }
 
             Message::SearchSubmitted => {
+                self.hovered_card_id = None;
+                self.hover_started_at = None;
+                self.stop_hover_preview();
                 if self.search_input_focused {
                     self.search_input_focused = false;
                     self.trigger_search_anim(if self.search_hovered { 300.0 } else { 145.0 });
@@ -4280,7 +4464,7 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                 Task::none()
             }
 
-            Message::ThumbnailDownloaded(url, handle, blurred_opt) => {
+            Message::ThumbnailDownloaded(url, handle, blurred_opt, tint_opt) => {
                 self.in_flight_thumbnails.remove(&url);
                 // Deduplicate LRU queue so the same URL never appears twice
                 self.thumbnail_order.retain(|k| k != &url);
@@ -4320,6 +4504,7 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                         } else {
                             self.thumbnail_cache.remove(&first_key);
                             self.blurred_thumbnails.remove(&first_key);
+                            self.card_tints.remove(&first_key);
                             evicted = true;
                         }
                     } else {
@@ -4333,6 +4518,9 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
 
                 if let Some(blurred) = blurred_opt {
                     self.blurred_thumbnails.insert(url.clone(), blurred);
+                }
+                if let Some(tint) = tint_opt {
+                    self.card_tints.insert(url.clone(), tint);
                 }
                 self.thumbnail_cache.insert(url.clone(), handle);
                 self.thumbnail_order.push_back(url);
@@ -5904,6 +6092,101 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                 )
             }
 
+            Message::ToggleSubscriptionsSidebar => {
+                self.config.show_subscriptions_sidebar = !self.config.show_subscriptions_sidebar;
+                self.config.save_async();
+                if self.config.show_subscriptions_sidebar && self.subscribed_channels.is_empty() {
+                    let it = self.innertube.clone();
+                    return Task::perform(
+                        async move { it.get_subscribed_channels().await },
+                        Message::SubscribedChannelsLoaded,
+                    );
+                }
+                Task::none()
+            }
+
+            Message::SubscribedChannelsLoaded(channels) => {
+                self.subscribed_channels = channels;
+                let avatar_urls: Vec<String> = self
+                    .subscribed_channels
+                    .iter()
+                    .take(60)
+                    .filter(|ch| !ch.avatar_url.is_empty())
+                    .map(|ch| ch.avatar_url.clone())
+                    .collect();
+                let mut tasks = Vec::new();
+                for url in avatar_urls {
+                    if let Some(t) = self.queue_thumbnail_download(&url) {
+                        tasks.push(t);
+                    }
+                }
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
+            }
+
+            Message::CardHoverEnter(vid) => {
+                if self.hovered_card_id.as_deref() != Some(vid.as_str()) {
+                    if self.hover_preview_video_id.as_deref() != Some(vid.as_str()) {
+                        self.stop_hover_preview();
+                    }
+                    self.hovered_card_id = Some(vid.clone());
+                    self.hover_anim_card_id = Some(vid);
+                    self.hover_started_at = Some(std::time::Instant::now());
+                    self.hover_anim_progress = self.hover_anim_progress.min(0.25);
+                }
+                Task::none()
+            }
+
+            Message::CardHoverExit(vid) => {
+                if self.hovered_card_id.as_deref() == Some(vid.as_str()) {
+                    self.hovered_card_id = None;
+                    self.hover_started_at = None;
+                    self.stop_hover_preview();
+                }
+                Task::none()
+            }
+
+            Message::HoverPreviewStreamReady(vid, stream_opt) => {
+                if self.hovered_card_id.as_deref() == Some(vid.as_str())
+                    && matches!(self.current_view, ViewMode::Home)
+                {
+                    if let Some((v_url, a_url, dur)) = stream_opt {
+                        self.stop_hover_preview();
+                        self.hover_preview_muted = true;
+                        self.hover_preview_requested_id = Some(vid.clone());
+                        if let Ok(preview_player) = player::HoverPreviewPlayer::start(v_url, a_url, true) {
+                            self.hover_preview_player = Some(preview_player);
+                            self.hover_preview_video_id = Some(vid);
+                            self.hover_preview_dur = dur;
+                            self.hover_preview_pos = 0.0;
+                            self.hover_preview_frame = None;
+                        }
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ToggleHoverPreviewMute => {
+                self.hover_preview_muted = !self.hover_preview_muted;
+                if let Some(p) = &self.hover_preview_player {
+                    p.set_muted(self.hover_preview_muted);
+                }
+                Task::none()
+            }
+
+            Message::SeekHoverPreview(frac) => {
+                if let Some(p) = &self.hover_preview_player {
+                    p.seek_to_fraction(frac as f64);
+                    if self.hover_preview_dur > 0.0 {
+                        self.hover_preview_pos = (frac as f64).clamp(0.0, 1.0) * self.hover_preview_dur;
+                    }
+                }
+                Task::none()
+            }
+
             Message::ToggleIncognito => {
                 self.config.incognito_mode = !self.config.incognito_mode;
                 self.innertube.set_incognito(self.config.incognito_mode);
@@ -6967,6 +7250,8 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                 self.config.save_async();
                 self.cached_subscriptions.clear();
                 self.cached_history.clear();
+                self.subscribed_channels.clear();
+                self.stop_hover_preview();
                 self.subscriptions_loaded_at = None;
                 self.history_loaded_at = None;
                 self.profile_hovered = false;
@@ -7004,7 +7289,16 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                             async move { it.get_user_profile().await },
                             |(url, name)| Message::UserProfileLoaded(url, name),
                         );
-                        return Task::batch([self.update(Message::ReloadFeed), profile_task]);
+                        let it_subs = self.innertube.clone();
+                        let subs_task = if self.config.show_subscriptions_sidebar {
+                            Task::perform(
+                                async move { it_subs.get_subscribed_channels().await },
+                                Message::SubscribedChannelsLoaded,
+                            )
+                        } else {
+                            Task::none()
+                        };
+                        return Task::batch([self.update(Message::ReloadFeed), profile_task, subs_task]);
                     }
                     Err(e) => {
                         self.auth_status = format!("Error al leer Firefox: {e}");
@@ -7038,7 +7332,16 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                             async move { it.get_user_profile().await },
                             |(url, name)| Message::UserProfileLoaded(url, name),
                         );
-                        return Task::batch([self.update(Message::ReloadFeed), profile_task]);
+                        let it_subs = self.innertube.clone();
+                        let subs_task = if self.config.show_subscriptions_sidebar {
+                            Task::perform(
+                                async move { it_subs.get_subscribed_channels().await },
+                                Message::SubscribedChannelsLoaded,
+                            )
+                        } else {
+                            Task::none()
+                        };
+                        return Task::batch([self.update(Message::ReloadFeed), profile_task, subs_task]);
                     }
                     Err(e) => {
                         self.auth_status = format!("Error al importar Chrome: {e}");
@@ -7060,6 +7363,8 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                 self.config.save_async();
                 self.cached_subscriptions.clear();
                 self.cached_history.clear();
+                self.subscribed_channels.clear();
+                self.stop_hover_preview();
                 self.subscriptions_loaded_at = None;
                 self.history_loaded_at = None;
                 self.profile_hovered = false;
@@ -7547,6 +7852,11 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                         }
                     }
                     iced::Event::Window(iced::window::Event::Unfocused) => {
+                        if self.hovered_card_id.is_some() || self.hover_preview_player.is_some() {
+                            self.hovered_card_id = None;
+                            self.hover_started_at = None;
+                            self.stop_hover_preview();
+                        }
                         if self.focused_window == Some(win_id) {
                             self.focused_window = None;
                             self.is_window_focused = false;
@@ -8810,21 +9120,74 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
             Message::CloseMainWindow,
         );
 
+        let hovered_card_state = self
+            .hover_anim_card_id
+            .as_deref()
+            .filter(|_| self.hover_anim_progress > 0.0)
+            .map(|id| (id, self.hover_anim_progress));
+
         let content: Element<'_, Message> = match &self.current_view {
-            ViewMode::Home => view_home_grid(
-                &self.home_videos,
-                &self.thumbnail_cache,
-                &self.blurred_thumbnails,
-                blur_amount,
-                self.window_size.0,
-                self.config.card_style,
-                self.config.home_columns,
-                self.is_loading_more_feed,
-                Message::OpenVideo,
-                Message::OpenVideoInNewTab,
-                Message::OpenChannel,
-                Message::HomeScrolled,
-            ),
+            ViewMode::Home => {
+                let show_sidebar = self.config.show_subscriptions_sidebar && self.window_size.0 >= 900.0;
+                let grid_width = if show_sidebar {
+                    (self.window_size.0 - SUBSCRIPTIONS_SIDEBAR_WIDTH).max(280.0)
+                } else {
+                    self.window_size.0
+                };
+                let hover_preview_view = self
+                    .hover_preview_video_id
+                    .as_deref()
+                    .or_else(|| self.hover_preview_requested_id.as_deref())
+                    .map(|vid| HoverPreviewView {
+                        video_id: vid,
+                        frame: self
+                            .hover_preview_frame
+                            .as_ref()
+                            .filter(|_| self.hover_preview_video_id.as_deref() == Some(vid)),
+                        muted: self.hover_preview_muted,
+                        position_secs: self.hover_preview_pos,
+                        duration_secs: self.hover_preview_dur,
+                        is_loading: self.hover_preview_requested_id.as_deref() == Some(vid)
+                            && self.hover_preview_frame.is_none(),
+                    });
+                let grid = view_home_grid(
+                    &self.home_videos,
+                    &self.thumbnail_cache,
+                    &self.blurred_thumbnails,
+                    blur_amount,
+                    grid_width,
+                    self.config.card_style,
+                    self.config.home_columns,
+                    self.is_loading_more_feed,
+                    hovered_card_state,
+                    &self.card_tints,
+                    hover_preview_view,
+                    Message::OpenVideo,
+                    Message::OpenVideoInNewTab,
+                    Message::OpenChannel,
+                    Message::CardHoverEnter,
+                    Message::CardHoverExit,
+                    Message::ToggleHoverPreviewMute,
+                    Message::SeekHoverPreview,
+                    Message::HomeScrolled,
+                );
+                if show_sidebar {
+                    row![
+                        view_subscriptions_sidebar(
+                            &self.subscribed_channels,
+                            &self.thumbnail_cache,
+                            Message::OpenChannel,
+                            Message::OpenSubscriptions,
+                        ),
+                        grid,
+                    ]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+                } else {
+                    grid
+                }
+            }
             ViewMode::Subscriptions => view_home_grid(
                 &self.home_videos,
                 &self.thumbnail_cache,
@@ -8834,9 +9197,16 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
                 self.config.card_style,
                 self.config.home_columns,
                 self.is_loading_more_feed,
+                hovered_card_state,
+                &self.card_tints,
+                None,
                 Message::OpenVideo,
                 Message::OpenVideoInNewTab,
                 Message::OpenChannel,
+                Message::CardHoverEnter,
+                Message::CardHoverExit,
+                Message::ToggleHoverPreviewMute,
+                Message::SeekHoverPreview,
                 Message::HomeScrolled,
             ),
             ViewMode::History => view_home_grid(
@@ -8848,9 +9218,16 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
                 self.config.card_style,
                 self.config.home_columns,
                 self.is_loading_more_feed,
+                hovered_card_state,
+                &self.card_tints,
+                None,
                 Message::OpenVideo,
                 Message::OpenVideoInNewTab,
                 Message::OpenChannel,
+                Message::CardHoverEnter,
+                Message::CardHoverExit,
+                Message::ToggleHoverPreviewMute,
+                Message::SeekHoverPreview,
                 Message::HomeScrolled,
             ),
             ViewMode::Downloads => {
@@ -8916,9 +9293,16 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
                 self.config.card_style,
                 self.config.home_columns,
                 false,
+                hovered_card_state,
+                &self.card_tints,
+                None,
                 Message::OpenVideo,
                 Message::OpenVideoInNewTab,
                 Message::OpenChannel,
+                Message::CardHoverEnter,
+                Message::CardHoverExit,
+                Message::ToggleHoverPreviewMute,
+                Message::SeekHoverPreview,
                 Message::HomeScrolled,
             ),
             ViewMode::Watch(_) | ViewMode::VideoFullscreen => {
@@ -9043,9 +9427,16 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
                         self.config.card_style,
                         self.config.home_columns,
                         self.is_loading_more_feed,
+                        hovered_card_state,
+                        &self.card_tints,
+                        None,
                         Message::OpenVideo,
                         Message::OpenVideoInNewTab,
                         Message::OpenChannel,
+                        Message::CardHoverEnter,
+                        Message::CardHoverExit,
+                        Message::ToggleHoverPreviewMute,
+                        Message::SeekHoverPreview,
                         Message::HomeScrolled,
                     ))
                     .width(Length::Fill)
@@ -9065,11 +9456,17 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
                         self.window_size.0,
                         self.config.card_style,
                         self.config.home_columns,
+                        hovered_card_state,
+                        &self.card_tints,
                         Message::SelectChannelTab,
                         Message::ToggleSubscribe,
                         Message::OpenVideo,
                         Message::OpenVideoInNewTab,
                         Message::OpenChannel,
+                        Message::CardHoverEnter,
+                        Message::CardHoverExit,
+                        Message::ToggleHoverPreviewMute,
+                        Message::SeekHoverPreview,
                     )
                 } else {
                     view_home_grid(
@@ -9081,9 +9478,16 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
                         self.config.card_style,
                         self.config.home_columns,
                         false,
+                        hovered_card_state,
+                        &self.card_tints,
+                        None,
                         Message::OpenVideo,
                         Message::OpenVideoInNewTab,
                         Message::OpenChannel,
+                        Message::CardHoverEnter,
+                        Message::CardHoverExit,
+                        Message::ToggleHoverPreviewMute,
+                        Message::SeekHoverPreview,
                         Message::HomeScrolled,
                     )
                 }
@@ -9476,6 +9880,7 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
                 self.config.theme,
                 self.config.custom_titlebar,
                 self.config.tab_two_rows,
+                self.config.show_subscriptions_sidebar,
                 self.config.incognito_mode,
                 self.config.auto_pip_on_unfocus,
                 self.config.full_buffer_tabs,
@@ -9500,6 +9905,7 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
                 Message::SetAppTheme,
                 Message::ToggleCustomTitlebar,
                 Message::ToggleTabTwoRows,
+                Message::ToggleSubscriptionsSidebar,
                 Message::ToggleIncognito,
                 Message::ToggleAutoPipOnUnfocus,
                 Message::ToggleFullBufferTabs,
@@ -9751,6 +10157,9 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
 
         let tab_rows_target = if self.tab_second_row_wanted() { 1.0 } else { 0.0 };
         let is_tab_rows_animating = (self.tab_two_rows_progress - tab_rows_target).abs() > 0.001;
+        let is_card_hover_active = self.hovered_card_id.is_some()
+            || self.hover_anim_progress > 0.0
+            || self.hover_preview_player.is_some();
 
         let has_active_animation = is_transitioning
             || is_view_fading
@@ -9766,7 +10175,8 @@ pub fn calculate_player_geometry(win_w: f32, win_h: f32, theater_mode: bool, scr
             || is_profile_animating
             || is_settings_modal_animating
             || is_search_glow_animating
-            || is_tab_rows_animating;
+            || is_tab_rows_animating
+            || is_card_hover_active;
 
         let has_playing_tab_glow = self.osd_state.is_playing
             && self.playing_video_id.is_some()

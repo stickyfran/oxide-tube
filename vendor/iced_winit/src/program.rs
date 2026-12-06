@@ -374,6 +374,10 @@ where
                 return;
             }
 
+            if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            }
+
             self.process_event(
                 event_loop,
                 Event::EventLoopAwakened(winit::event::Event::NewEvents(cause)),
@@ -472,15 +476,25 @@ where
                             Control::ChangeFlow(flow) => {
                                 use winit::event_loop::ControlFlow;
 
+                                let now = Instant::now();
+                                let flow = match flow {
+                                    ControlFlow::WaitUntil(at) if at <= now => {
+                                        ControlFlow::WaitUntil(
+                                            now + std::time::Duration::from_millis(4),
+                                        )
+                                    }
+                                    other => other,
+                                };
+
                                 match (event_loop.control_flow(), flow) {
                                     (
                                         ControlFlow::WaitUntil(current),
                                         ControlFlow::WaitUntil(new),
-                                    ) if new < current => {}
+                                    ) if current > now && new > current => {}
                                     (
                                         ControlFlow::WaitUntil(target),
                                         ControlFlow::Wait,
-                                    ) if target > Instant::now() => {}
+                                    ) if target > now => {}
                                     _ => {
                                         event_loop.set_control_flow(flow);
                                     }
@@ -674,6 +688,8 @@ async fn run_instance<P, C>(
     let mut ui_caches = FxHashMap::default();
     let mut user_interfaces = ManuallyDrop::new(FxHashMap::default());
     let mut clipboard = Clipboard::unconnected();
+    let mut consecutive_present_errors: FxHashMap<window::Id, u32> =
+        FxHashMap::default();
 
     debug.startup_finished();
 
@@ -907,6 +923,7 @@ async fn run_instance<P, C>(
                         }
 
                         debug.render_started();
+                        window.raw.pre_present_notify();
                         match compositor.present(
                             &mut window.renderer,
                             &mut window.surface,
@@ -915,6 +932,7 @@ async fn run_instance<P, C>(
                             &debug.overlay(),
                         ) {
                             Ok(()) => {
+                                let _ = consecutive_present_errors.remove(&id);
                                 debug.render_finished();
                             }
                             Err(error) => match error {
@@ -922,7 +940,8 @@ async fn run_instance<P, C>(
                                 compositor::SurfaceError::OutOfMemory => {
                                     panic!("{:?}", error);
                                 }
-                                _ => {
+                                compositor::SurfaceError::Outdated
+                                | compositor::SurfaceError::Lost => {
                                     debug.render_finished();
 
                                     log::error!(
@@ -930,12 +949,33 @@ async fn run_instance<P, C>(
                                         presenting surface."
                                     );
 
-                                    // Try rendering all windows again next frame.
-                                    for (_id, window) in
-                                        window_manager.iter_mut()
-                                    {
+                                    compositor.configure_surface(
+                                        &mut window.surface,
+                                        physical_size.width,
+                                        physical_size.height,
+                                    );
+
+                                    let err_count = consecutive_present_errors
+                                        .entry(id)
+                                        .and_modify(|c| *c = c.saturating_add(1))
+                                        .or_insert(1);
+
+                                    if *err_count == 1 {
                                         window.raw.request_redraw();
+                                    } else {
+                                        let backoff_ms = if *err_count > 5 { 250 } else { 100 };
+                                        let _ = control_sender.start_send(Control::ChangeFlow(
+                                            ControlFlow::WaitUntil(
+                                                Instant::now()
+                                                    + std::time::Duration::from_millis(backoff_ms),
+                                            ),
+                                        ));
                                     }
+                                }
+                                compositor::SurfaceError::Timeout => {
+                                    debug.render_finished();
+                                    // Do not tight-loop request_redraw() when the compositor
+                                    // is withholding swapchain images (e.g. minimized/occluded).
                                 }
                             },
                         }

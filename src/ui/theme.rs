@@ -266,6 +266,55 @@ pub fn yt_live_badge_container(_theme: &iced::Theme) -> container::Style {
     }
 }
 
+pub fn home_card_tinted_button(
+    card_style: crate::config::CardStyle,
+    hover_t: f32,
+    tint: Option<Color>,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    let radius = match card_style {
+        crate::config::CardStyle::Squircle => 12,
+        crate::config::CardStyle::Rectangular => 0,
+    };
+    move |_theme, status| {
+        let active_t = match status {
+            button::Status::Pressed => 1.0,
+            button::Status::Hovered => hover_t.max(0.18),
+            _ => hover_t,
+        }
+        .clamp(0.0, 1.0);
+
+        if active_t <= 0.005 {
+            return button::Style {
+                background: Some(Color::TRANSPARENT.into()),
+                border: border::rounded(radius),
+                ..button::Style::default()
+            };
+        }
+
+        let (bg, border_color) = match tint {
+            Some(c) => (
+                Color::from_rgba(c.r, c.g, c.b, 0.17 * active_t),
+                Color::from_rgba(c.r, c.g, c.b, 0.24 * active_t),
+            ),
+            None => (
+                Color::from_rgba(1.0, 1.0, 1.0, 0.10 * active_t),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.12 * active_t),
+            ),
+        };
+
+        button::Style {
+            background: Some(bg.into()),
+            border: iced::Border {
+                color: border_color,
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn home_card_button(card_style: crate::config::CardStyle) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     let radius = match card_style {
         crate::config::CardStyle::Squircle => 12,
