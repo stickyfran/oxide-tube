@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod accounts;
 mod auth;
 mod cache_manager;
@@ -10410,8 +10412,10 @@ Type=Application
 fn open_external_url(url: &str) {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("cmd")
             .args(["/C", "start", "", url])
+            .creation_flags(0x08000000)
             .spawn();
     }
     #[cfg(target_os = "macos")]

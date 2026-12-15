@@ -920,14 +920,17 @@ fn detect_login_browser() -> Option<LoginBrowser> {
         ];
 
         // Check default browser ProgId first
-        if let Ok(output) = std::process::Command::new("reg")
+        use std::os::windows::process::CommandExt;
+        let mut reg_cmd = std::process::Command::new("reg");
+        reg_cmd
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
                 "/v",
                 "ProgId",
             ])
-            .output()
+            .creation_flags(0x08000000);
+        if let Ok(output) = reg_cmd.output()
         {
             if output.status.success() {
                 let out = String::from_utf8_lossy(&output.stdout).to_lowercase();

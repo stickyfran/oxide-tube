@@ -2795,6 +2795,8 @@ impl InnerTubeClient {
 
         // 1st attempt: direct fast extraction (avoids stale cookie errors and loads in ~2.5s)
         let mut cmd = tokio::process::Command::new(&binary);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(0x08000000);
         cmd.env("PATH", &combined_path)
             .arg("--js-runtimes")
             .arg("node")
@@ -2811,6 +2813,8 @@ impl InnerTubeClient {
                 eprintln!("[yt-dlp] 1st attempt exit {:?}, trying fallback with firefox cookies", out.status.code());
                 // 2nd fallback attempt: with firefox cookies (for age-restricted or members-only videos)
                 let mut fallback = tokio::process::Command::new(&binary);
+                #[cfg(target_os = "windows")]
+                fallback.creation_flags(0x08000000);
                 fallback.env("PATH", &combined_path)
                     .arg("--js-runtimes")
                     .arg("node")
