@@ -2026,6 +2026,8 @@ impl MitubApp {
                 parsed_desc_urls: Vec::new(),
                 parsed_desc_timestamps: Vec::new(),
                 videostats_playback_url: None,
+                is_members_only: false,
+                playability_error: None,
             }));
 
             let it_watch = innertube.clone();
@@ -3518,6 +3520,9 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                             self.pip_watch_details = Some(Arc::clone(&details));
                         }
 
+                        if details.video_streams.is_empty() {
+                            self.osd_state.has_playback_error = true;
+                        }
                         self.watch_details = Some(details);
                         if !rec_tasks.is_empty() {
                             return Task::batch(rec_tasks);
@@ -3646,6 +3651,8 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                     parsed_desc_urls: Vec::new(),
                     parsed_desc_timestamps: Vec::new(),
                     videostats_playback_url: None,
+                    is_members_only: matched_card.as_ref().map(|c| c.is_members_only).unwrap_or(false),
+                    playability_error: None,
                 }));
 
                 let mut target_saved_pos_ms = self.config.saved_positions.get(&video_id).copied().unwrap_or(0);
@@ -4090,6 +4097,9 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                             ));
                         }
 
+                        if details.video_streams.is_empty() {
+                            self.osd_state.has_playback_error = true;
+                        }
                         self.watch_details = Some(details);
                         if !tasks.is_empty() {
                             return Task::batch(tasks);
@@ -4797,7 +4807,10 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                                     ));
                                 }
 
-                                self.watch_details = Some(details);
+                                if details.video_streams.is_empty() {
+                            self.osd_state.has_playback_error = true;
+                        }
+                        self.watch_details = Some(details);
                                 self.playing_video_id = Some(vid.clone());
                                 self.video_started_at = Some(std::time::Instant::now());
                                 self.osd_state.is_playing = true;
@@ -5560,6 +5573,7 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                                     duration_str: h.duration_str.clone(),
                                     thumbnail_url: h.thumbnail_url.clone(),
                                     is_live: false,
+                                    is_members_only: false,
                                     meta_suffix: " • Visto recientemente".to_string(),
                                 });
                             }
@@ -5616,6 +5630,7 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                                     duration_str: h.duration_str.clone(),
                                     thumbnail_url: h.thumbnail_url.clone(),
                                     is_live: false,
+                                    is_members_only: false,
                                     meta_suffix: String::new(),
                                 })
                                 .collect();
@@ -6793,6 +6808,8 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                                 parsed_desc_urls: Vec::new(),
                                 parsed_desc_timestamps: Vec::new(),
                                 videostats_playback_url: None,
+                                is_members_only: false,
+                                playability_error: None,
                             }));
 
                             let mut tasks = vec![scroll_reset_task];

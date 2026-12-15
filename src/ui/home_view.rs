@@ -226,9 +226,48 @@ pub fn view_video_card<'a, Message: Clone + 'static>(
             ]
             .align_y(Alignment::Center)
             .into()
+        } else if let Some(m_badge) = video.is_members_only.then(|| {
+            container(
+                text("Solo para miembros")
+                    .size(10)
+                    .color(iced::Color { a: text_alpha, ..iced::Color::from_rgb8(0x4a, 0xde, 0x80) }),
+            )
+            .padding([2, 6])
+            .style(move |_t| container::Style {
+                background: Some(Color::from_rgba(0.05, 0.18, 0.10, 0.90).into()),
+                border: iced::Border {
+                    color: Color::from_rgba(0.22, 0.78, 0.42, 0.55),
+                    width: 1.0,
+                    radius: (badge_radius as f32).into(),
+                },
+                ..container::Style::default()
+            })
+        }) {
+            row![m_badge, Space::with_width(Length::Fill), badge_element]
+                .align_y(Alignment::Center)
+                .into()
         } else {
             row![Space::with_width(Length::Fill), badge_element].into()
         }
+    } else if video.is_members_only {
+        let m_badge = container(
+            text("Solo para miembros")
+                .size(10)
+                .color(iced::Color { a: text_alpha, ..iced::Color::from_rgb8(0x4a, 0xde, 0x80) }),
+        )
+        .padding([2, 6])
+        .style(move |_t| container::Style {
+            background: Some(Color::from_rgba(0.05, 0.18, 0.10, 0.90).into()),
+            border: iced::Border {
+                color: Color::from_rgba(0.22, 0.78, 0.42, 0.55),
+                width: 1.0,
+                radius: (badge_radius as f32).into(),
+            },
+            ..container::Style::default()
+        });
+        row![m_badge, Space::with_width(Length::Fill), badge_element]
+            .align_y(Alignment::Center)
+            .into()
     } else {
         row![Space::with_width(Length::Fill), badge_element].into()
     };
@@ -376,17 +415,43 @@ pub fn view_video_card<'a, Message: Clone + 'static>(
     .spacing(0)
     .align_y(Alignment::Center);
 
+    let members_meta_badge: Option<Element<'a, Message>> = if video.is_members_only {
+        Some(
+            container(
+                text("Miembros")
+                    .size(10)
+                    .color(iced::Color { a: text_alpha, ..iced::Color::from_rgb8(0x4a, 0xde, 0x80) }),
+            )
+            .padding([1, 6])
+            .style(move |_t| container::Style {
+                background: Some(Color::from_rgba(0.05, 0.18, 0.10, 0.75).into()),
+                border: iced::Border {
+                    color: Color::from_rgba(0.22, 0.78, 0.42, 0.45),
+                    width: 1.0,
+                    radius: (badge_radius as f32).into(),
+                },
+                ..container::Style::default()
+            })
+            .into(),
+        )
+    } else {
+        None
+    };
+
     // Contenido a la derecha del avatar:
     // Línea 1 y 2: Título completo (2 líneas)
     // Línea 3: Canal views y hora
     let info_col: Element<'a, Message> = if blur > 0.08 {
         let pill_alpha = (blur * 0.36).clamp(0.0, 0.45);
-        let text_col = column![
+        let mut text_col = column![
             title_elem,
             meta_line,
         ]
         .spacing(4)
         .width(Length::Fill);
+        if let Some(mb) = members_meta_badge {
+            text_col = text_col.push(mb);
+        }
 
         let blur_bars = column![
             container(Space::with_width(Length::Fill))
@@ -411,12 +476,15 @@ pub fn view_video_card<'a, Message: Clone + 'static>(
 
         stack![text_col, blur_bars].into()
     } else {
-        column![
+        let mut col = column![
             title_elem,
             meta_line,
         ]
-        .spacing(4)
-        .into()
+        .spacing(4);
+        if let Some(mb) = members_meta_badge {
+            col = col.push(mb);
+        }
+        col.into()
     };
 
     let details_row = row![channel_avatar_btn, info_col]

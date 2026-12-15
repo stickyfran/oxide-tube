@@ -269,9 +269,13 @@ pub fn view_watch_page<'a, Message: Clone + 'static>(
                 row![
                     Space::with_width(Length::Fill),
                     if osd_state.has_playback_error {
+                        let err_msg = details
+                            .playability_error
+                            .as_deref()
+                            .unwrap_or("No se pudo reproducir este formato o stream.");
                         container(
                             column![
-                                text("No se pudo reproducir este formato o stream.")
+                                text(err_msg)
                                     .size(13)
                                     .color(COLOR_TEXT_PRIMARY),
                                 button(
@@ -710,6 +714,29 @@ pub fn view_watch_page<'a, Message: Clone + 'static>(
                 ..container::Style::default()
             })
             .into()
+    } else if details.is_members_only {
+        column![
+            text(&details.title)
+                .size(20)
+                .color(COLOR_TEXT_PRIMARY),
+            container(
+                text("Solo para miembros del canal")
+                    .size(11)
+                    .color(iced::Color::from_rgb8(0x4a, 0xde, 0x80)),
+            )
+            .padding([3, 8])
+            .style(|_t| container::Style {
+                background: Some(iced::Color::from_rgba(0.05, 0.18, 0.10, 0.85).into()),
+                border: iced::Border {
+                    color: iced::Color::from_rgba(0.22, 0.78, 0.42, 0.55),
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        ]
+        .spacing(6)
+        .into()
     } else {
         text(&details.title)
             .size(20)
@@ -1675,15 +1702,43 @@ pub fn view_compact_card<'a, Message: Clone + 'static>(
             ..container::Style::default()
         });
 
-    let badge_overlay = container(
-        column![
-            Space::with_height(Length::Fill),
-            row![Space::with_width(Length::Fill), thumb_badge],
-        ],
-    )
-    .width(Length::Fixed(168.0))
-    .height(Length::Fixed(94.0))
-    .padding(4);
+    let badge_overlay = if video.is_members_only {
+        let members_badge = container(
+            text("Miembros")
+                .size(9)
+                .color(iced::Color { a: text_alpha, ..iced::Color::from_rgb8(0x4a, 0xde, 0x80) }),
+        )
+        .padding([1, 5])
+        .style(move |_t| container::Style {
+            background: Some(iced::Color::from_rgba(0.05, 0.18, 0.10, 0.90).into()),
+            border: iced::Border {
+                color: iced::Color::from_rgba(0.22, 0.78, 0.42, 0.55),
+                width: 1.0,
+                radius: (badge_radius as f32).into(),
+            },
+            ..container::Style::default()
+        });
+        container(
+            column![
+                row![members_badge, Space::with_width(Length::Fill)],
+                Space::with_height(Length::Fill),
+                row![Space::with_width(Length::Fill), thumb_badge],
+            ],
+        )
+        .width(Length::Fixed(168.0))
+        .height(Length::Fixed(94.0))
+        .padding(4)
+    } else {
+        container(
+            column![
+                Space::with_height(Length::Fill),
+                row![Space::with_width(Length::Fill), thumb_badge],
+            ],
+        )
+        .width(Length::Fixed(168.0))
+        .height(Length::Fixed(94.0))
+        .padding(4)
+    };
 
     let active_thumb = if blur > 0.20 {
         blurred_thumb_handle.or(thumb_handle)
@@ -1789,7 +1844,31 @@ pub fn view_compact_card<'a, Message: Clone + 'static>(
     .padding([2, 6])
     .on_press(on_add_to_queue(video_clone));
 
-    let info_col = column![title_elem, chan_btn, meta, queue_btn].spacing(3).width(Length::Fill);
+    let actions_row: Element<'a, Message> = if video.is_members_only {
+        let members_pill = container(
+            text("Miembros")
+                .size(9)
+                .color(iced::Color { a: text_alpha, ..iced::Color::from_rgb8(0x4a, 0xde, 0x80) }),
+        )
+        .padding([1, 5])
+        .style(move |_t| container::Style {
+            background: Some(iced::Color::from_rgba(0.05, 0.18, 0.10, 0.75).into()),
+            border: iced::Border {
+                color: iced::Color::from_rgba(0.22, 0.78, 0.42, 0.45),
+                width: 1.0,
+                radius: (badge_radius as f32).into(),
+            },
+            ..container::Style::default()
+        });
+        row![queue_btn, members_pill]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        queue_btn.into()
+    };
+
+    let info_col = column![title_elem, chan_btn, meta, actions_row].spacing(3).width(Length::Fill);
 
     let card_btn = button(row![thumb_element, info_col].spacing(10).align_y(Alignment::Start))
         .style(compact_card_button(card_style))

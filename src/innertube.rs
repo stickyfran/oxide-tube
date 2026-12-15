@@ -27,6 +27,8 @@ pub struct VideoCard {
     pub duration_str: String,
     pub thumbnail_url: String,
     pub is_live: bool,
+    #[serde(default)]
+    pub is_members_only: bool,
     pub meta_suffix: String,
 }
 
@@ -144,6 +146,10 @@ pub struct WatchDetails {
     pub parsed_desc_timestamps: Vec<(String, u64)>,
     #[serde(default)]
     pub videostats_playback_url: Option<String>,
+    #[serde(default)]
+    pub is_members_only: bool,
+    #[serde(default)]
+    pub playability_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -673,6 +679,16 @@ impl InnerTubeClient {
     // ANTI-SHORTS FIREWALL INSPECTION
     // =========================================================================
 
+    /// Detects YouTube "Members only" / "Solo para miembros" badges across lockupViewModel and legacy renderers.
+    pub fn has_members_only_badge(val: &Value) -> bool {
+        json_contains_str(val, "BADGE_STYLE_TYPE_MEMBERS_ONLY")
+            || json_contains_str(val, "SPONSORSHIP_STAR")
+            || json_contains_str(val, "Solo para miembros")
+            || json_contains_str(val, "Members only")
+            || json_contains_str(val, "Members-only")
+            || json_contains_str(val, "Miembros del canal")
+    }
+
     /// Checks if a JSON node is a Shorts container or item that must be rejected
     pub fn is_shorts_object(val: &Value) -> bool {
         if let Some(obj) = val.as_object() {
@@ -691,7 +707,7 @@ impl InnerTubeClient {
                 }
             }
 
-            // lockupViewModel with contentType == "LOCKUP_CONTENT_TYPE_SHORTS" or Members-Only badge
+            // lockupViewModel with contentType == "LOCKUP_CONTENT_TYPE_SHORTS"
             if let Some(vm) = obj.get("lockupViewModel").or_else(|| obj.get("content").and_then(|c| c.get("lockupViewModel"))) {
                 if let Some(ctype) = vm.get("contentType").and_then(|s| s.as_str()) {
                     if ctype == "LOCKUP_CONTENT_TYPE_SHORTS" {
@@ -703,13 +719,6 @@ impl InnerTubeClient {
                         return true;
                     }
                 }
-                if json_contains_str(vm, "BADGE_STYLE_TYPE_MEMBERS_ONLY")
-                    || json_contains_str(vm, "Solo para miembros")
-                    || json_contains_str(vm, "Members only")
-                    || json_contains_str(vm, "SPONSORSHIP_STAR")
-                {
-                    return true;
-                }
             }
 
             // Inspect videoRenderer / compactVideoRenderer / gridVideoRenderer
@@ -718,20 +727,6 @@ impl InnerTubeClient {
                     if let Some(nav) = renderer.get("navigationEndpoint") {
                         if nav.get("reelWatchEndpoint").is_some() {
                             return true;
-                        }
-                    }
-                    if let Some(badges) = renderer.get("badges").and_then(|v| v.as_array()) {
-                        for badge in badges {
-                            if let Some(mb) = badge.get("metadataBadgeRenderer") {
-                                let style = mb.get("style").and_then(|s| s.as_str()).unwrap_or("");
-                                let label = mb.get("label").and_then(|s| s.as_str()).unwrap_or("");
-                                if style == "BADGE_STYLE_TYPE_MEMBERS_ONLY"
-                                    || label.contains("miembros")
-                                    || label.contains("Members")
-                                {
-                                    return true;
-                                }
-                            }
                         }
                     }
                     if let Some(overlays) = renderer.get("thumbnailOverlays").and_then(|v| v.as_array()) {
@@ -984,6 +979,8 @@ impl InnerTubeClient {
                 format!(" • {}", parts.join(" • "))
             };
 
+            let is_members_only = Self::has_members_only_badge(vm);
+
             return Some(VideoCard {
                 video_id,
                 title,
@@ -995,6 +992,7 @@ impl InnerTubeClient {
                 duration_str,
                 thumbnail_url,
                 is_live,
+                is_members_only,
                 meta_suffix,
             });
         }
@@ -1145,6 +1143,8 @@ impl InnerTubeClient {
             format!(" • {}", parts.join(" • "))
         };
 
+        let is_members_only = Self::has_members_only_badge(renderer);
+
         Some(VideoCard {
             video_id,
             title,
@@ -1156,6 +1156,7 @@ impl InnerTubeClient {
             duration_str,
             thumbnail_url,
             is_live,
+            is_members_only,
             meta_suffix,
         })
     }
@@ -2106,8 +2107,25 @@ impl InnerTubeClient {
             (n_json, p_json)
         };
 
-        if let Some(status) = player_json.get("playabilityStatus").and_then(|p| p.get("status")).and_then(|s| s.as_str()) {
+        let mut raw_playability_error: Option<String> = None;
+        if let Some(ps) = player_json.get("playabilityStatus") {
+            let status = ps.get("status").and_then(|s| s.as_str()).unwrap_or("");
             if status == "LOGIN_REQUIRED" || status == "UNPLAYABLE" || status == "ERROR" {
+                let reason = ps
+                    .get("reason")
+                    .and_then(|s| s.as_str())
+                    .or_else(|| {
+                        ps.get("errorScreen")
+                            .and_then(|e| e.get("playerErrorMessageRenderer"))
+                            .and_then(|r| r.get("reason"))
+                            .and_then(|r| r.get("simpleText").or_else(|| r.get("runs").and_then(|a| a.get(0)).and_then(|x| x.get("text"))))
+                            .and_then(|s| s.as_str())
+                    })
+                    .unwrap_or("")
+                    .trim();
+                if !reason.is_empty() {
+                    raw_playability_error = Some(reason.to_string());
+                }
                 player_json = Value::Null;
             }
         }
@@ -2319,8 +2337,10 @@ impl InnerTubeClient {
             sb.cmp(&sa)
         });
 
-        // Deduplicate video streams by (height, codec_family) so both VP9 and AV1 are available in the quality selector!
+        // Deduplicate video streams by (height, codec_family) so both VP9 and AV1 are available in the quality selector,
+        // while keeping one <=1080p AVC1 (H.264) stream as a fallback for the playback watchdog.
         let mut seen_height_codec = std::collections::HashSet::new();
+        let mut kept_h264_fallback = false;
         video_streams.retain(|s| {
             if s.height == 0 {
                 return false;
@@ -2332,8 +2352,11 @@ impl InnerTubeClient {
             } else {
                 "AVC1"
             };
-            // Keep VP9 and AV1 (and AVC1 only if neither VP9 nor AV1 exists at that height)
             if family == "AVC1" && seen_height_codec.iter().any(|&(h, _)| h == s.height) {
+                if !kept_h264_fallback && s.height <= 1080 {
+                    kept_h264_fallback = true;
+                    return seen_height_codec.insert((s.height, family));
+                }
                 return false;
             }
             seen_height_codec.insert((s.height, family))
@@ -2444,6 +2467,28 @@ impl InnerTubeClient {
             .and_then(|u| u.as_str())
             .map(|s| s.to_string());
 
+        let is_members_only = Self::has_members_only_badge(&next_json)
+            || raw_playability_error.as_deref().is_some_and(|r| {
+                let rl = r.to_lowercase();
+                rl.contains("miembros")
+                    || rl.contains("members-only")
+                    || rl.contains("members only")
+                    || rl.contains("join this channel")
+                    || rl.contains("únete a este canal")
+            });
+        let playability_error = if video_streams.is_empty() {
+            if is_members_only {
+                Some(
+                    raw_playability_error
+                        .unwrap_or_else(|| "Este video es exclusivo para miembros del canal.".to_string()),
+                )
+            } else {
+                raw_playability_error
+            }
+        } else {
+            None
+        };
+
         let details = Arc::new(WatchDetails {
             video_id: video_id.to_string(),
             title,
@@ -2470,6 +2515,8 @@ impl InnerTubeClient {
             parsed_desc_urls,
             parsed_desc_timestamps,
             videostats_playback_url,
+            is_members_only,
+            playability_error,
         });
 
         if !details.is_live {
@@ -2758,9 +2805,9 @@ impl InnerTubeClient {
             .arg("--no-warnings")
             .arg(&target_url);
 
-        let output = match cmd.output().await {
-            Ok(out) if out.status.success() => Some(out.stdout),
-            Ok(out) => {
+        let output = match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => Some(out.stdout),
+            Ok(Ok(out)) => {
                 eprintln!("[yt-dlp] 1st attempt exit {:?}, trying fallback with firefox cookies", out.status.code());
                 // 2nd fallback attempt: with firefox cookies (for age-restricted or members-only videos)
                 let mut fallback = tokio::process::Command::new(&binary);
@@ -2775,13 +2822,17 @@ impl InnerTubeClient {
                     .arg("--no-playlist")
                     .arg("--no-warnings")
                     .arg(&target_url);
-                match fallback.output().await {
-                    Ok(f_out) if f_out.status.success() => Some(f_out.stdout),
+                match tokio::time::timeout(Duration::from_secs(15), fallback.output()).await {
+                    Ok(Ok(f_out)) if f_out.status.success() => Some(f_out.stdout),
                     _ => None,
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 eprintln!("[yt-dlp] spawn error: {e}");
+                None
+            }
+            Err(_) => {
+                eprintln!("[yt-dlp] 1st attempt timed out after 15s for {video_id}");
                 None
             }
         };
@@ -4182,5 +4233,61 @@ mod tests {
 
         assert_eq!(subs[2].channel_id, "UC_COLL_3");
         assert_eq!(subs[2].title, "Canal Colapsado");
+    }
+
+    #[test]
+    fn parse_video_card_preserves_and_flags_members_only_videos() {
+        let members_renderer = serde_json::json!({
+            "videoRenderer": {
+                "videoId": "MEMB1234567",
+                "title": { "runs": [{ "text": "Video exclusivo" }] },
+                "ownerText": { "runs": [{ "text": "Canal Test" }] },
+                "badges": [
+                    {
+                        "metadataBadgeRenderer": {
+                            "style": "BADGE_STYLE_TYPE_MEMBERS_ONLY",
+                            "label": "Solo para miembros"
+                        }
+                    }
+                ]
+            }
+        });
+        assert!(!InnerTubeClient::is_shorts_object(&members_renderer));
+        let card = InnerTubeClient::parse_video_card(&members_renderer).expect("members video should parse");
+        assert_eq!(card.video_id, "MEMB1234567");
+        assert!(card.is_members_only);
+
+        let regular_renderer = serde_json::json!({
+            "videoRenderer": {
+                "videoId": "NORM1234567",
+                "title": { "runs": [{ "text": "Video normal" }] },
+                "ownerText": { "runs": [{ "text": "Canal Test" }] }
+            }
+        });
+        let regular_card = InnerTubeClient::parse_video_card(&regular_renderer).expect("normal video should parse");
+        assert!(!regular_card.is_members_only);
+
+        let members_lockup = serde_json::json!({
+            "lockupViewModel": {
+                "contentId": "LOCK1234567",
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "metadata": {
+                    "lockupMetadataViewModel": {
+                        "title": { "content": "Lockup Miembros" },
+                        "metadata": {
+                            "contentMetadataViewModel": {
+                                "metadataRows": [
+                                    { "metadataParts": [{ "text": { "content": "Canal Test" } }] },
+                                    { "metadataParts": [{ "badge": { "style": "BADGE_STYLE_TYPE_MEMBERS_ONLY", "label": "Members only" } }] }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(!InnerTubeClient::is_shorts_object(&members_lockup));
+        let lockup_card = InnerTubeClient::parse_video_card(&members_lockup).expect("members lockup should parse");
+        assert!(lockup_card.is_members_only);
     }
 }
