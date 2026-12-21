@@ -471,6 +471,12 @@ pub fn render_stats() -> (u64, u64, u64, u64) {
 unsafe impl Send for WaylandZeroCopyPlayer {}
 unsafe impl Sync for WaylandZeroCopyPlayer {}
 
+fn is_local_media_url(url: &str) -> bool {
+    url.starts_with("file://")
+        || url.starts_with("http://127.0.0.1:")
+        || url.starts_with("http://localhost:")
+}
+
 impl WaylandZeroCopyPlayer {
     pub fn new<W>(_window: &W) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
     where
@@ -1541,7 +1547,7 @@ impl WaylandZeroCopyPlayer {
         *self.last_error.safe_lock() = None;
         // Show the buffering spinner immediately while mpv resolves the
         // manifest and fetches the first segments (skip for local files).
-        let is_local = video_url.starts_with("file://");
+        let is_local = is_local_media_url(video_url);
         self.is_buffering.store(!is_local, Ordering::SeqCst);
         self.is_seeking.store(false, Ordering::SeqCst);
         self.buffering_percent.store(if is_local { 100 } else { 0 }, Ordering::SeqCst);
@@ -1576,6 +1582,14 @@ impl WaylandZeroCopyPlayer {
                 mpv_set_property_string(ctx, b"start\0".as_ptr() as _, b"0\0".as_ptr() as _);
             }
             self.current_pos_ms.store(0, Ordering::SeqCst);
+        }
+
+        // Progressive localhost endpoints can legitimately wait while the
+        // downloader fetches more bytes; give them a generous timeout while
+        // keeping the short timeout for direct CDN streams.
+        let net_timeout = CString::new(if is_local { "30" } else { "8" })?;
+        unsafe {
+            mpv_set_property_string(ctx, b"network-timeout\0".as_ptr() as _, net_timeout.as_ptr());
         }
 
         // Load primary video stream and synchronized audio track
@@ -1687,7 +1701,8 @@ impl WaylandZeroCopyPlayer {
     }
 
     pub fn is_playing_local(&self) -> bool {
-        self.current_video_url.safe_lock().starts_with("file://")
+        let url = self.current_video_url.safe_lock();
+        is_local_media_url(url.as_str())
     }
 
     pub fn seek_ms(&self, target_ms: u64) -> u64 {

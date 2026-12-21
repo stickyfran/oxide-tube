@@ -104,6 +104,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          RUSTFLAGS: "-C target-cpu=generic -C link-arg=-fuse-ld=mold"
         run: cargo build --release
 
       - name: Package tarball
@@ -152,7 +154,10 @@ jobs:
             Cliente nativo de YouTube desarrollado en 100% Rust sobre `iced 0.13` y `libmpv`.
             
             ### Novedades:
-            - **Soporte de Enlaces de YouTube**: Apertura directa por CLI (`mitub <URL>`) e IPC de instancia única local.
+            - **Descarga y reproducción unificadas**: El buffer de reproducción y la descarga completa comparten la misma descarga progresiva mediante un servidor local con soporte de rangos.
+            - **Reproducción local inmediata**: Los videos ya descargados se reconocen y reproducen desde disco al instante, sin esperar a YouTube.
+            - **Progreso de descarga en tiempo real**: Barra y texto «Descargando X% · velocidad» en los controles y en pantalla completa.
+            - **Soporte de Enlaces de YouTube**: Apertura directa por CLI (`tube-oxide <URL>`) e IPC de instancia única local.
             - **PiP con Aspect Ratio Perfecto**: Ajuste automático sin barras negras ni deformaciones al redimensionar.
             - **Renderizado Zero-Copy**: Decodificación acelerada por hardware directa a superficie Wayland con libmpv.
             - **Bajo consumo de memoria**: Objetivo < 350 MB RAM en reproducción activa.

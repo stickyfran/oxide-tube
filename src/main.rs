@@ -7,6 +7,7 @@ mod config;
 mod innertube;
 mod live_chat;
 mod player;
+mod progressive_server;
 mod wayland_plane;
 mod power_manager;
 mod ui;
@@ -198,6 +199,7 @@ pub enum Message {
     TabsScrolled(iced::widget::scrollable::Viewport),
     TabsFirstRowScrolled(iced::widget::scrollable::Viewport),
     TriggerFullBuffer(String),
+    ProgressiveReady(String, String, Option<String>),
     FullBufferTitle(String, String),
     DeleteDownloadedVideo(String),
     VideoDeleted(u64, u64),
@@ -245,6 +247,20 @@ pub enum Message {
     RequestDeleteAccount(String),
     CancelDeleteAccount,
     ConfirmDeleteAccount,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackSource {
+    LocalFile,
+    Progressive,
+    Remote,
+}
+
+#[derive(Debug, Clone)]
+struct PendingProgressivePlayback {
+    video_id: String,
+    seek_ms: Option<u64>,
+    auto_play: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -419,6 +435,9 @@ pub struct MitubApp {
     cursor_hidden_fullscreen: bool,
     suppress_autoplay_on_launch: bool,
     playing_from_local: bool,
+    progressive_streams: HashMap<String, (String, Option<String>)>,
+    progressive_playing_id: Option<String>,
+    pending_progressive_playback: Option<PendingProgressivePlayback>,
     search_anim: Option<(f32, f32, std::time::Instant, f32)>,
     search_hover_exit_at: Option<std::time::Instant>,
     search_focus_glow: f32,
@@ -1050,18 +1069,266 @@ fn extract_youtube_video_id(input: &str) -> Option<String> {
     None
 }
 
+static ACTIVE_DOWNLOAD_VIDEO: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn set_active_download_video(id: Option<&str>) {
+    if let Ok(mut guard) = ACTIVE_DOWNLOAD_VIDEO.lock() {
+        *guard = id.map(|v| v.to_string());
+    }
+}
+
+fn is_active_download_video(id: &str) -> bool {
+    ACTIVE_DOWNLOAD_VIDEO
+        .lock()
+        .map(|guard| guard.as_deref() == Some(id))
+        .unwrap_or(false)
+}
+
+async fn download_progressive_stream(
+    http_client: reqwest::Client,
+    stream_url: String,
+    part_path: PathBuf,
+    dest_path: PathBuf,
+    state: Arc<progressive_server::ProgressiveFileState>,
+    vid_id: String,
+) -> Result<u64, String> {
+    use iced::futures::StreamExt;
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt;
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(true)
+        .open(&part_path)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut downloaded = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    state.downloaded.store(downloaded, Ordering::Release);
+    let mut total_size: u64 = state.total.load(Ordering::Acquire);
+    let mut failed_attempts: u32 = 0;
+
+    // Small ranged requests start producing playable bytes and progress
+    // almost immediately even when the CDN throttles connections.
+    const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
+
+    loop {
+        if total_size > 0 && downloaded >= total_size {
+            break;
+        }
+        if failed_attempts >= 6 {
+            return Err(format!(
+                "No se pudo continuar la descarga desde el byte {downloaded}"
+            ));
+        }
+
+        let range_end = if total_size > 0 {
+            (downloaded + CHUNK_SIZE - 1).min(total_size - 1)
+        } else {
+            downloaded + CHUNK_SIZE - 1
+        };
+        let range_header = format!("bytes={downloaded}-{range_end}");
+        let chunk_start = downloaded;
+        let requested_len = range_end - chunk_start + 1;
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            http_client
+                .get(&stream_url)
+                .header(reqwest::header::REFERER, "https://www.youtube.com/")
+                .header(reqwest::header::ORIGIN, "https://www.youtube.com")
+                .header(reqwest::header::RANGE, &range_header)
+                .send(),
+        )
+        .await;
+
+        let resp = match response {
+            Err(_) => {
+                failed_attempts += 1;
+                eprintln!(
+                    "[Mitub Download] Timeout pidiendo datos para {vid_id}; reintentando"
+                );
+                tokio::time::sleep(tokio::time::Duration::from_millis(
+                    300 * failed_attempts as u64,
+                ))
+                .await;
+                continue;
+            }
+            Ok(Err(e)) => {
+                failed_attempts += 1;
+                eprintln!("[Mitub Download] Error de red para {vid_id}: {e}; reintentando");
+                tokio::time::sleep(tokio::time::Duration::from_millis(
+                    300 * failed_attempts as u64,
+                ))
+                .await;
+                continue;
+            }
+            Ok(Ok(resp))
+                if resp.status().is_success()
+                    || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT =>
+            {
+                resp
+            }
+            Ok(Ok(resp))
+                if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE =>
+            {
+                total_size = downloaded;
+                state.total.store(total_size, Ordering::Release);
+                break;
+            }
+            Ok(Ok(resp)) => {
+                failed_attempts += 1;
+                eprintln!(
+                    "[Mitub Download] HTTP {} para {vid_id}; reintentando",
+                    resp.status()
+                );
+                tokio::time::sleep(tokio::time::Duration::from_millis(
+                    300 * failed_attempts as u64,
+                ))
+                .await;
+                continue;
+            }
+        };
+
+        let response_status = resp.status();
+
+        // Learn the total size from the first ranged response instead of
+        // paying for a separate HEAD request.
+        if total_size == 0 {
+            if let Some(content_range) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Some((_, total_str)) = content_range.split_once('/') {
+                    total_size = total_str.trim().parse::<u64>().unwrap_or(0);
+                }
+            }
+            if total_size == 0 && response_status == reqwest::StatusCode::OK {
+                if let Some(len) = resp.content_length() {
+                    total_size = chunk_start + len;
+                }
+            }
+            if total_size > 0 {
+                state.total.store(total_size, Ordering::Release);
+            }
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut wrote_any = false;
+        let mut read_error: Option<String> = None;
+
+        loop {
+            let next = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                stream.next(),
+            )
+            .await;
+
+            match next {
+                Err(_) => {
+                    read_error = Some("timeout leyendo datos".to_string());
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    read_error = Some(e.to_string());
+                    break;
+                }
+                Ok(Some(Ok(bytes))) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                    downloaded += bytes.len() as u64;
+                    state.downloaded.store(downloaded, Ordering::Release);
+                    wrote_any = true;
+
+                    if total_size > 0 && downloaded >= total_size {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = read_error {
+            if wrote_any {
+                failed_attempts = 0;
+            } else {
+                failed_attempts += 1;
+            }
+            eprintln!(
+                "[Mitub Download] {vid_id}: {err}; continuando desde {downloaded}"
+            );
+            tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+            continue;
+        }
+
+        if total_size > 0 && downloaded >= total_size {
+            break;
+        }
+
+        if total_size == 0 {
+            if response_status != reqwest::StatusCode::PARTIAL_CONTENT {
+                break;
+            }
+            if downloaded.saturating_sub(chunk_start) < requested_len {
+                break;
+            }
+        }
+
+        if !wrote_any {
+            failed_attempts += 1;
+            tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
+            continue;
+        }
+
+        failed_attempts = 0;
+    }
+
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+
+    // On Windows libmpv may still hold the old `.part` path open for a moment
+    // while it drains the last bytes. Retry the rename briefly so the final
+    // `.mp4` cache entry can be published without interrupting playback.
+    let mut rename_error: Option<String> = None;
+    for _ in 0..40 {
+        match tokio::fs::rename(&part_path, &dest_path).await {
+            Ok(_) => {
+                rename_error = None;
+                break;
+            }
+            Err(e) => {
+                rename_error = Some(e.to_string());
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
+    if let Some(e) = rename_error {
+        return Err(format!("No se pudo finalizar {vid_id}: {e}"));
+    }
+    if total_size == 0 {
+        total_size = downloaded;
+    }
+    state.total.store(total_size, Ordering::Release);
+    state.finished.store(true, Ordering::Release);
+    Ok(downloaded)
+}
+
 fn start_full_buffer_task(
     innertube: Arc<InnerTubeClient>,
     video_id: String,
     initial_title: String,
     known_streams: Option<(String, Option<String>)>,
+    priority: bool,
 ) -> Task<Message> {
     static FULL_BUFFER_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     Task::run(
         iced::stream::channel(100, move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
             use iced::futures::SinkExt;
-
-            let _download_permit = FULL_BUFFER_SEM.acquire().await;
+            use std::sync::atomic::{AtomicBool, Ordering};
 
             let cache_dir = crate::cache_manager::video_cache_dir();
             let _ = tokio::fs::create_dir_all(&cache_dir).await;
@@ -1075,21 +1342,9 @@ fn start_full_buffer_task(
             let v_part = cache_dir.join(format!("{video_id}_video.part"));
             let a_part = cache_dir.join(format!("{video_id}_audio.part"));
 
-            // If already complete on disk and non-empty:
-            if v_dest.exists() && std::fs::metadata(&v_dest).map(|m| m.len() > 1024).unwrap_or(false) {
-                let has_audio = a_dest.exists() && std::fs::metadata(&a_dest).map(|m| m.len() > 1024).unwrap_or(false);
-                let total = std::fs::metadata(&v_dest).map(|m| m.len()).unwrap_or(0)
-                    + std::fs::metadata(&a_dest).map(|m| m.len()).unwrap_or(0);
-                let _ = output.send(Message::FullBufferProgress(video_id.clone(), 100, total, total, 0)).await;
-                let _ = output.send(Message::FullBufferComplete(
-                    video_id,
-                    v_dest,
-                    if has_audio { Some(a_dest) } else { None },
-                )).await;
-                return;
-            }
-
-            // Get streams
+            // Resolve streams first so we know whether a separate audio file
+            // is expected; this avoids marking a video-only download complete
+            // when the audio stream is still missing.
             let (v_url, a_url) = if let Some(streams) = known_streams {
                 streams
             } else {
@@ -1104,7 +1359,12 @@ fn start_full_buffer_task(
                             crate::cache_manager::save_video_title(&video_id, &title);
                             let _ = output.send(Message::FullBufferTitle(video_id.clone(), title)).await;
                         }
-                        let v_stream = details.video_streams.iter().find(|s| s.height <= 1080).or_else(|| details.video_streams.first());
+                        let v_stream = details
+                            .video_streams
+                            .iter()
+                            .filter(|s| s.height <= 1080)
+                            .max_by_key(|s| (s.height, s.fps, s.bitrate))
+                            .or_else(|| details.video_streams.first());
                         let a_stream = select_best_audio_stream(&details.audio_streams, crate::config::PreferredAudioLanguage::Original);
                         match v_stream {
                             Some(v) => (v.url.clone(), a_stream.map(|a| a.url.clone())),
@@ -1121,335 +1381,276 @@ fn start_full_buffer_task(
                 }
             };
 
+            let has_separate_audio = a_url.is_some();
+            let v_len_disk = tokio::fs::metadata(&v_dest).await.map(|m| m.len()).unwrap_or(0);
+            let a_len_disk = tokio::fs::metadata(&a_dest).await.map(|m| m.len()).unwrap_or(0);
+            let v_done_disk = v_dest.is_file() && v_len_disk > 1024;
+            let a_done_disk = a_dest.is_file() && a_len_disk > 1024;
+            let non_empty_part = |p: &PathBuf| {
+                std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)
+            };
+            let parts_clean = !non_empty_part(&v_part) && !non_empty_part(&a_part);
+
+            if v_done_disk
+                && (!has_separate_audio || a_done_disk)
+                && parts_clean
+            {
+                let total = v_len_disk + if a_done_disk { a_len_disk } else { 0 };
+                let _ = output.send(Message::FullBufferProgress(video_id.clone(), 100, total, total, 0)).await;
+                let _ = output.send(Message::FullBufferComplete(
+                    video_id,
+                    v_dest,
+                    if has_separate_audio || a_done_disk { Some(a_dest) } else { None },
+                )).await;
+                return;
+            }
+
+            // Reuse a finished video file when only the audio stream is
+            // missing (for example after an interrupted previous attempt).
+            let reuse_video = v_done_disk && has_separate_audio && !a_done_disk;
+            if reuse_video {
+                let _ = tokio::fs::remove_file(&v_part).await;
+            }
+            if !reuse_video && !v_part.exists() {
+                let _ = tokio::fs::File::create(&v_part).await;
+            }
+            if has_separate_audio && !a_part.exists() {
+                let _ = tokio::fs::File::create(&a_part).await;
+            }
+
+            // Background tab preloads are limited to two concurrent downloads,
+            // but the video the user is currently watching always skips the
+            // queue so playback never waits behind background tabs.
+            let _download_permit: Option<tokio::sync::SemaphorePermit<'static>> = if priority {
+                None
+            } else {
+                let mut permit: Option<tokio::sync::SemaphorePermit<'static>> = None;
+                loop {
+                    if is_active_download_video(&video_id) {
+                        break;
+                    }
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        FULL_BUFFER_SEM.acquire(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => {
+                            permit = Some(p);
+                            break;
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => {}
+                    }
+                }
+                permit
+            };
+
+            let v_state = Arc::new(progressive_server::ProgressiveFileState::new(
+                v_part.clone(),
+                v_dest.clone(),
+            ));
+            if reuse_video {
+                v_state.downloaded.store(v_len_disk, Ordering::Release);
+                v_state.total.store(v_len_disk, Ordering::Release);
+                v_state.finished.store(true, Ordering::Release);
+            }
+            let a_state = if has_separate_audio {
+                Some(Arc::new(progressive_server::ProgressiveFileState::new(
+                    a_part.clone(),
+                    a_dest.clone(),
+                )))
+            } else {
+                None
+            };
+
+            // Start the local progressive server and tell the app where to
+            // point mpv. From here on playback reads the same bytes that the
+            // downloader writes, so there is only one network fetch.
+            let Some((v_local, a_local)) =
+                progressive_server::start_progressive_server(v_state.clone(), a_state.clone()).await
+            else {
+                let _ = output
+                    .send(Message::FullBufferError(
+                        video_id,
+                        "No se pudo iniciar el servidor local de reproducción".to_string(),
+                    ))
+                    .await;
+                return;
+            };
+            let _ = output
+                .send(Message::ProgressiveReady(
+                    video_id.clone(),
+                    v_local,
+                    a_local,
+                ))
+                .await;
+
             const UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0";
             let client = reqwest::Client::builder()
                 .user_agent(UA)
-                .timeout(Duration::from_secs(45))
+                .connect_timeout(Duration::from_secs(8))
                 .tcp_nodelay(true)
                 .build()
                 .unwrap_or_default();
 
-            let _ = output.send(Message::FullBufferProgress(video_id.clone(), 3, 0, 0, 0)).await;
-
-            let has_separate_audio = a_url.is_some();
-            let v_range = if has_separate_audio { (3u8, 75u8) } else { (3u8, 98u8) };
-
-            // Downloads a stream with small ranged requests and streams the
-            // body straight to disk. This keeps the UI informed from the first
-            // received bytes and lets us recover from stalled CDN connections.
-            let download_stream_chunked = |stream_url: String,
-                                           part_path: PathBuf,
-                                           dest_path: PathBuf,
-                                           pct_start: u8,
-                                           pct_end: u8,
-                                           base_downloaded: u64,
-                                           total_file_offset: u64,
-                                           mut out_sender: iced::futures::channel::mpsc::Sender<Message>,
-                                           vid_id: String| {
-                let http_client = client.clone();
-                async move {
-                    use iced::futures::StreamExt;
-                    use tokio::io::AsyncWriteExt;
-
-                    let mut file = tokio::fs::OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .append(true)
-                        .open(&part_path)
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                    let mut downloaded = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-                    let mut total_size: u64 = 0;
-
-                    let mut last_speed_time = std::time::Instant::now();
-                    let mut last_speed_bytes: u64 = downloaded;
-                    let mut current_speed_bps: u64 = 0;
-                    let mut last_emit_time = std::time::Instant::now();
-                    let mut failed_attempts: u32 = 0;
-
-                    // Smaller chunks start producing progress almost
-                    // immediately even when YouTube throttles the CDN.
-                    const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
-
-                    loop {
-                        if total_size > 0 && downloaded >= total_size {
-                            break;
-                        }
-                        if failed_attempts >= 6 {
-                            return Err(format!(
-                                "No se pudo continuar la descarga desde el byte {downloaded}"
-                            ));
-                        }
-
-                        let range_end = if total_size > 0 {
-                            (downloaded + CHUNK_SIZE - 1).min(total_size - 1)
-                        } else {
-                            downloaded + CHUNK_SIZE - 1
-                        };
-                        let range_header = format!("bytes={downloaded}-{range_end}");
-                        let chunk_start = downloaded;
-                        let requested_len = range_end - chunk_start + 1;
-
-                        let response = http_client
-                            .get(&stream_url)
-                            .header(reqwest::header::REFERER, "https://www.youtube.com/")
-                            .header(reqwest::header::ORIGIN, "https://www.youtube.com")
-                            .header(reqwest::header::RANGE, &range_header)
-                            .send()
-                            .await;
-
-                        let resp = match response {
-                            Ok(resp)
-                                if resp.status().is_success()
-                                    || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT =>
-                            {
-                                resp
-                            }
-                            Ok(resp)
-                                if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE =>
-                            {
-                                total_size = downloaded;
-                                break;
-                            }
-                            Ok(resp) => {
-                                failed_attempts += 1;
-                                eprintln!(
-                                    "[Mitub Download] HTTP {} para {vid_id}; reintentando",
-                                    resp.status()
-                                );
-                                tokio::time::sleep(tokio::time::Duration::from_millis(
-                                    300 * failed_attempts as u64,
-                                ))
-                                .await;
-                                continue;
-                            }
-                            Err(e) => {
-                                failed_attempts += 1;
-                                eprintln!(
-                                    "[Mitub Download] Error de red para {vid_id}: {e}; reintentando"
-                                );
-                                tokio::time::sleep(tokio::time::Duration::from_millis(
-                                    300 * failed_attempts as u64,
-                                ))
-                                .await;
-                                continue;
-                            }
-                        };
-
-                        let response_status = resp.status();
-
-                        // Learn the total size from the first ranged response
-                        // instead of paying for a separate HEAD request.
-                        if total_size == 0 {
-                            if let Some(content_range) = resp
-                                .headers()
-                                .get(reqwest::header::CONTENT_RANGE)
-                                .and_then(|v| v.to_str().ok())
-                            {
-                                if let Some((_, total_str)) = content_range.split_once('/') {
-                                    total_size = total_str.trim().parse::<u64>().unwrap_or(0);
-                                }
-                            }
-                            if total_size == 0 && response_status == reqwest::StatusCode::OK {
-                                if let Some(len) = resp.content_length() {
-                                    total_size = chunk_start + len;
-                                }
-                            }
-                        }
-
-                        let mut stream = resp.bytes_stream();
-                        let mut wrote_any = false;
-                        let mut read_error: Option<String> = None;
-
-                        loop {
-                            let next = tokio::time::timeout(
-                                std::time::Duration::from_secs(10),
-                                stream.next(),
-                            )
-                            .await;
-
-                            match next {
-                                Err(_) => {
-                                    read_error = Some("timeout leyendo datos".to_string());
-                                    break;
-                                }
-                                Ok(None) => break,
-                                Ok(Some(Err(e))) => {
-                                    read_error = Some(e.to_string());
-                                    break;
-                                }
-                                Ok(Some(Ok(bytes))) => {
-                                    if bytes.is_empty() {
-                                        continue;
-                                    }
-                                    file.write_all(&bytes).await.map_err(|e| e.to_string())?;
-                                    downloaded += bytes.len() as u64;
-                                    wrote_any = true;
-
-                                    let now = std::time::Instant::now();
-                                    let elapsed_speed =
-                                        now.duration_since(last_speed_time).as_secs_f64();
-                                    if elapsed_speed >= 0.3 {
-                                        let diff = downloaded.saturating_sub(last_speed_bytes);
-                                        current_speed_bps =
-                                            (diff as f64 / elapsed_speed) as u64;
-                                        last_speed_bytes = downloaded;
-                                        last_speed_time = now;
-                                    }
-
-                                    if now.duration_since(last_emit_time).as_millis() >= 200 {
-                                        last_emit_time = now;
-                                        let p = if total_size > 0 {
-                                            pct_start as f32
-                                                + (downloaded as f32 / total_size as f32)
-                                                    * (pct_end - pct_start) as f32
-                                        } else {
-                                            pct_start as f32
-                                        };
-                                        let p_u8 = p
-                                            .clamp(pct_start as f32, pct_end as f32)
-                                            as u8;
-                                        let total_display = if total_size > 0 {
-                                            total_file_offset + total_size
-                                        } else {
-                                            0
-                                        };
-                                        let _ = out_sender
-                                            .send(Message::FullBufferProgress(
-                                                vid_id.clone(),
-                                                p_u8,
-                                                base_downloaded + downloaded,
-                                                total_display,
-                                                current_speed_bps,
-                                            ))
-                                            .await;
-                                    }
-
-                                    if total_size > 0 && downloaded >= total_size {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some(err) = read_error {
-                            if wrote_any {
-                                failed_attempts = 0;
-                            } else {
-                                failed_attempts += 1;
-                            }
-                            eprintln!(
-                                "[Mitub Download] {vid_id}: {err}; continuando desde {downloaded}"
-                            );
-                            tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
-                            continue;
-                        }
-
-                        if total_size > 0 && downloaded >= total_size {
-                            break;
-                        }
-
-                        if total_size == 0 {
-                            // No Content-Range: a 200 response means the full
-                            // remaining file was delivered. A 206 response is
-                            // followed by another ranged request if this chunk
-                            // was complete.
-                            if response_status != reqwest::StatusCode::PARTIAL_CONTENT {
-                                break;
-                            }
-                            if downloaded.saturating_sub(chunk_start) < requested_len {
-                                break;
-                            }
-                        }
-
-                        if !wrote_any {
-                            failed_attempts += 1;
-                            tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
-                            continue;
-                        }
-
-                        failed_attempts = 0;
+            let progress_sender = output.clone();
+            let progress_done = Arc::new(AtomicBool::new(false));
+            let ticker_done = progress_done.clone();
+            let ticker_video = v_state.clone();
+            let ticker_audio = a_state.clone();
+            let ticker_vid = video_id.clone();
+            let ticker = tokio::spawn(async move {
+                let mut last_bytes: u64 = 0;
+                let mut last_time = std::time::Instant::now();
+                loop {
+                    if ticker_done.load(Ordering::Acquire) {
+                        break;
                     }
-
-                    file.flush().await.map_err(|e| e.to_string())?;
-
-                    let p = pct_end as f32;
-                    let total_display = if total_size > 0 {
-                        total_file_offset + total_size
-                    } else {
-                        base_downloaded + downloaded
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    if ticker_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let vd = ticker_video.downloaded.load(Ordering::Acquire);
+                    let vt = ticker_video.total.load(Ordering::Acquire);
+                    let (ad, at) = match &ticker_audio {
+                        Some(s) => (
+                            s.downloaded.load(Ordering::Acquire),
+                            s.total.load(Ordering::Acquire),
+                        ),
+                        None => (0, 0),
                     };
-                    let _ = out_sender
+                    let done = vd.saturating_add(ad);
+                    let total_known = vt > 0 && (!has_separate_audio || at > 0);
+                    let total = if total_known { vt.saturating_add(at) } else { 0 };
+                    let pct = if total > 0 {
+                        (((done as f64 / total as f64) * 100.0).floor()).clamp(1.0, 99.0) as u8
+                    } else {
+                        1
+                    };
+                    let now = std::time::Instant::now();
+                    let dt = now.duration_since(last_time).as_secs_f64();
+                    let mut speed = 0u64;
+                    if dt > 0.05 {
+                        speed = ((done.saturating_sub(last_bytes) as f64) / dt) as u64;
+                        last_bytes = done;
+                        last_time = now;
+                    }
+                    let _ = progress_sender
                         .send(Message::FullBufferProgress(
-                            vid_id.clone(),
-                            p as u8,
-                            base_downloaded + downloaded,
-                            total_display,
-                            current_speed_bps,
+                            ticker_vid.clone(),
+                            pct,
+                            done,
+                            total,
+                            speed,
                         ))
                         .await;
+                }
+            });
 
-                    tokio::fs::rename(&part_path, &dest_path)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok::<u64, String>(downloaded)
+            let v_http = client.clone();
+            let v_state_fut = v_state.clone();
+            let v_part_fut = v_part.clone();
+            let v_dest_fut = v_dest.clone();
+            let vid_v = video_id.clone();
+            let video_fut = async move {
+                if reuse_video {
+                    Ok(v_len_disk)
+                } else {
+                    download_progressive_stream(
+                        v_http,
+                        v_url,
+                        v_part_fut,
+                        v_dest_fut,
+                        v_state_fut,
+                        vid_v,
+                    )
+                    .await
                 }
             };
 
-            let v_bytes = match download_stream_chunked(
-                v_url,
-                v_part.clone(),
-                v_dest.clone(),
-                v_range.0,
-                v_range.1,
-                0,
-                0,
-                output.clone(),
-                video_id.clone(),
-            ).await {
+            let a_http = client.clone();
+            let a_state_fut = a_state.clone();
+            let a_part_fut = a_part.clone();
+            let a_dest_fut = a_dest.clone();
+            let vid_a = video_id.clone();
+            let audio_fut = async move {
+                match (a_url, a_state_fut) {
+                    (Some(url), Some(st)) => Some(
+                        download_progressive_stream(
+                            a_http,
+                            url,
+                            a_part_fut,
+                            a_dest_fut,
+                            st,
+                            vid_a,
+                        )
+                        .await,
+                    ),
+                    _ => None,
+                }
+            };
+
+            let (v_res, a_res) = tokio::join!(video_fut, audio_fut);
+            progress_done.store(true, Ordering::Release);
+            let _ = ticker.await;
+
+            let v_bytes = match v_res {
                 Ok(b) => b,
                 Err(e) => {
                     eprintln!("[Mitub Full Buffer Download Error for {video_id}]: {e}");
-                    let _ = tokio::fs::remove_file(&v_part).await;
-                    let _ = output.send(Message::FullBufferError(video_id, format!("Error descargando video: {e}"))).await;
+                    v_state.mark_failed();
+                    if let Some(st) = &a_state {
+                        st.mark_failed();
+                    }
+                    let _ = output
+                        .send(Message::FullBufferError(
+                            video_id,
+                            format!("Error descargando video: {e}"),
+                        ))
+                        .await;
                     return;
                 }
             };
 
             let mut a_bytes: u64 = 0;
-            let final_a_dest = if let Some(audio_url) = a_url {
-                let _ = output.send(Message::FullBufferProgress(video_id.clone(), 78, v_bytes, v_bytes, 0)).await;
-                let a_range = (78u8, 98u8);
-
-                match download_stream_chunked(
-                    audio_url,
-                    a_part.clone(),
-                    a_dest.clone(),
-                    a_range.0,
-                    a_range.1,
-                    v_bytes,
-                    v_bytes,
-                    output.clone(),
-                    video_id.clone(),
-                ).await {
-                    Ok(b) => {
-                        a_bytes = b;
-                        Some(a_dest)
-                    }
-                    Err(e) => {
-                        eprintln!("[Mitub Full Buffer Audio Download Error for {video_id}]: {e}");
-                        let _ = tokio::fs::remove_file(&a_part).await;
-                        let _ = output.send(Message::FullBufferError(video_id, format!("Error descargando audio: {e}"))).await;
-                        return;
-                    }
+            let final_a_dest = match a_res {
+                Some(Ok(b)) => {
+                    a_bytes = b;
+                    Some(a_dest.clone())
                 }
-            } else {
-                None
+                Some(Err(e)) => {
+                    eprintln!("[Mitub Full Buffer Audio Download Error for {video_id}]: {e}");
+                    if let Some(st) = &a_state {
+                        st.mark_failed();
+                    }
+                    let _ = output
+                        .send(Message::FullBufferError(
+                            video_id,
+                            format!("Error descargando audio: {e}"),
+                        ))
+                        .await;
+                    return;
+                }
+                None => None,
             };
 
-            let _ = output.send(Message::FullBufferProgress(video_id.clone(), 100, v_bytes + a_bytes, v_bytes + a_bytes, 0)).await;
-            let _ = output.send(Message::FullBufferComplete(video_id, v_dest, final_a_dest)).await;
+            let _ = output
+                .send(Message::FullBufferProgress(
+                    video_id.clone(),
+                    100,
+                    v_bytes + a_bytes,
+                    v_bytes + a_bytes,
+                    0,
+                ))
+                .await;
+            let _ = output
+                .send(Message::FullBufferComplete(
+                    video_id,
+                    v_dest,
+                    final_a_dest,
+                ))
+                .await;
         }),
         std::convert::identity,
     )
@@ -1815,6 +2016,9 @@ impl MitubApp {
             cursor_hidden_fullscreen: false,
             suppress_autoplay_on_launch: false,
             playing_from_local: false,
+            progressive_streams: HashMap::new(),
+            progressive_playing_id: None,
+            pending_progressive_playback: None,
             search_anim: None,
             search_hover_exit_at: None,
             search_focus_glow: 0.0,
@@ -2031,6 +2235,24 @@ impl MitubApp {
                 is_members_only: false,
                 playability_error: None,
             }));
+
+            // Restored cached videos start immediately from disk instead of
+            // waiting for YouTube metadata to arrive.
+            if let Some((v_file, a_file)) = app.sync_local_cache_state(&vid) {
+                let v_str = format!("file://{}", v_file.to_string_lossy());
+                let a_str = a_file.as_ref().map(|p| format!("file://{}", p.to_string_lossy()));
+                let seek_ms = if saved_ms > 0 { Some(saved_ms) } else { None };
+                let auto_play = !app.suppress_autoplay_on_launch;
+                app.suppress_autoplay_on_launch = false;
+                let _ = app.start_stream_playback(
+                    &vid,
+                    &v_str,
+                    a_str.as_deref(),
+                    seek_ms,
+                    auto_play,
+                    PlaybackSource::LocalFile,
+                );
+            }
 
             let it_watch = innertube.clone();
             let vid_copy = vid.clone();
@@ -2738,6 +2960,172 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
         video_id.to_string()
     }
 
+    /// Returns local file paths for a fully downloaded video, also refreshing
+    /// `buffer_downloads` from disk so cached videos are always recognized (for
+    /// example after restoring a session or switching tabs).
+    fn sync_local_cache_state(&mut self, video_id: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+        if let Some(st) = self.buffer_downloads.get(video_id) {
+            if st.is_complete {
+                if let Some(v) = &st.video_path {
+                    if v.is_file() && std::fs::metadata(v).map(|m| m.len() > 1024).unwrap_or(false) {
+                        let audio = st.audio_path.as_ref().filter(|p| p.is_file()).cloned();
+                        return Some((v.clone(), audio));
+                    }
+                }
+            }
+        }
+        // Drop stale "complete" bookkeeping whose files disappeared before
+        // falling back to the disk scan, so a new download can start again.
+        if self
+            .buffer_downloads
+            .get(video_id)
+            .map(|st| st.is_complete)
+            .unwrap_or(false)
+        {
+            self.buffer_downloads.remove(video_id);
+        }
+        if let Some((v_path, a_path, size)) = crate::cache_manager::cached_video_paths(video_id) {
+            let title = self.find_video_title(video_id);
+            self.buffer_downloads.insert(
+                video_id.to_string(),
+                BufferDownloadState {
+                    title,
+                    percent: 100,
+                    downloaded_bytes: size,
+                    total_bytes: size,
+                    speed_bytes_per_sec: 0,
+                    is_complete: true,
+                    video_path: Some(v_path.clone()),
+                    audio_path: a_path.clone(),
+                    started_at: unix_now(),
+                },
+            );
+            return Some((v_path, a_path));
+        }
+        None
+    }
+
+    /// Single entry point to (re)launch mpv, keeping the playback source flags
+    /// in sync so cached, progressive-local and remote streams don't fight.
+    fn start_stream_playback(
+        &mut self,
+        video_id: &str,
+        video_uri: &str,
+        audio_uri: Option<&str>,
+        seek_ms: Option<u64>,
+        auto_play: bool,
+        source: PlaybackSource,
+    ) -> bool {
+        if video_uri.is_empty() {
+            self.osd_state.has_playback_error = true;
+            return false;
+        }
+        let Some(player) = self.player.clone() else {
+            return false;
+        };
+        let is_local_file = source == PlaybackSource::LocalFile;
+        let is_progressive = source == PlaybackSource::Progressive;
+        let is_local_transport = is_local_file || is_progressive;
+        self.playing_video_id = Some(video_id.to_string());
+        self.playback_retry_count = 0;
+        self.osd_state.has_playback_error = false;
+        self.osd_state.first_frame_rendered = false;
+        self.osd_state.is_playing = auto_play;
+        self.osd_state.is_fully_buffered = is_local_file;
+        self.osd_state.is_buffering = !is_local_transport;
+        self.osd_state.buffering_percent = if is_local_transport { 100 } else { 0 };
+        self.playing_from_local = is_local_file;
+        self.progressive_playing_id = if is_progressive { Some(video_id.to_string()) } else { None };
+        self.video_started_at = if auto_play { Some(std::time::Instant::now()) } else { None };
+        set_active_download_video(Some(video_id));
+        let result = if auto_play {
+            player.play_stream_with_seek(video_uri, audio_uri, seek_ms)
+        } else {
+            player.play_stream_with_seek_paused(video_uri, audio_uri, seek_ms)
+        };
+        if let Err(e) = result {
+            eprintln!("[Playback Error] failed to launch stream: {e}");
+            self.osd_state.has_playback_error = true;
+            self.osd_state.is_playing = false;
+            return false;
+        }
+        self.sync_player_viewport();
+        true
+    }
+
+    /// Switches the currently playing remote stream to the local progressive
+    /// endpoint (preserving position and play/pause state) when available.
+    fn switch_to_progressive_if_needed(&mut self, video_id: &str) -> bool {
+        let Some((v_url, a_url)) = self.progressive_streams.get(video_id).cloned() else {
+            return false;
+        };
+        if self.playing_video_id.as_deref() != Some(video_id) {
+            return false;
+        }
+        if self.playing_from_local || self.progressive_playing_id.as_deref() == Some(video_id) {
+            return false;
+        }
+        let player = self.player.clone();
+        let pos_ms = player.as_ref().map(|p| p.get_position_ms()).unwrap_or(0);
+        let playing_now = player
+            .as_ref()
+            .map(|p| p.is_playing())
+            .unwrap_or(self.osd_state.is_playing);
+        let seek_ms = if pos_ms > 500 { Some(pos_ms) } else { None };
+        self.start_stream_playback(
+            video_id,
+            &v_url,
+            a_url.as_deref(),
+            seek_ms,
+            playing_now,
+            PlaybackSource::Progressive,
+        )
+    }
+
+    /// Falls back to the regular remote stream when a progressive download
+    /// fails, so playback never stays stuck on a broken localhost endpoint.
+    fn fallback_progressive_to_remote(
+        &mut self,
+        video_id: &str,
+        seek_ms: Option<u64>,
+        auto_play: bool,
+    ) -> bool {
+        self.progressive_streams.remove(video_id);
+        self.progressive_playing_id = None;
+        let details = self
+            .watch_details
+            .as_ref()
+            .filter(|d| d.video_id == video_id)
+            .cloned()
+            .or_else(|| self.tab_details_cache.get(video_id).cloned());
+        let Some(details) = details else {
+            if self.playing_video_id.as_deref() == Some(video_id) {
+                self.osd_state.has_playback_error = true;
+            }
+            return false;
+        };
+        let Some(stream) = select_best_stream(&details.video_streams, &self.config) else {
+            if self.playing_video_id.as_deref() == Some(video_id) {
+                self.osd_state.has_playback_error = true;
+            }
+            return false;
+        };
+        let v_uri = stream.playback_uri("v");
+        let a_uri = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang)
+            .map(|s| s.playback_uri("a"));
+        if let Some(player) = &self.player {
+            player.set_stream_buffer_profile(stream.height, self.power_profile);
+        }
+        self.start_stream_playback(
+            video_id,
+            &v_uri,
+            a_uri.as_deref(),
+            seek_ms,
+            auto_play,
+            PlaybackSource::Remote,
+        )
+    }
+
     fn compute_pip_aspect_size(&self, raw_w: f32, raw_h: f32, edge: Option<PipResizeEdge>) -> (f32, f32) {
         let ratio = self.current_video_aspect_ratio();
         let min_short = 135.0_f32;
@@ -2855,10 +3243,9 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                                 self.player = Some(p_arc.clone());
                                 println!("[WaylandZeroCopy] libmpv Hardware Zero-Copy bound to wl_surface 0x{surf_ptr:x}, wl_display 0x{disp_ptr:x}");
 
-                                if let Some(details) = &self.watch_details {
+                                if let Some(details) = self.watch_details.clone() {
                                     if let Some(stream) = select_best_stream(&details.video_streams, &self.config) {
-                                        let v_uri = stream.playback_uri("v");
-                                        let a_uri = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang).map(|a| a.playback_uri("a"));
+                                        let vid = details.video_id.clone();
                                         let mut seek_target = None;
                                         if let Some(tab_idx) = self.active_tab_idx {
                                             if let Some(tab) = self.tabs.get(tab_idx) {
@@ -2871,12 +3258,61 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                                                 }
                                             }
                                         }
-                                        self.playing_video_id = Some(details.video_id.clone());
-                                        self.video_started_at = Some(std::time::Instant::now());
-                                        self.playback_retry_count = 0;
-                                        self.osd_state.is_playing = true;
-                                        let _ = p_arc.play_stream_with_seek(&v_uri, a_uri.as_deref(), seek_target);
-                                        self.sync_player_viewport();
+                                        let suppress_autoplay = self.suppress_autoplay_on_launch;
+                                        self.suppress_autoplay_on_launch = false;
+                                        let auto_play = !suppress_autoplay;
+                                        if let Some((v_file, a_file)) = self.sync_local_cache_state(&vid) {
+                                            self.pending_progressive_playback = None;
+                                            let v_str = format!("file://{}", v_file.to_string_lossy());
+                                            let a_str = a_file
+                                                .as_ref()
+                                                .map(|p| format!("file://{}", p.to_string_lossy()));
+                                            let _ = self.start_stream_playback(
+                                                &vid,
+                                                &v_str,
+                                                a_str.as_deref(),
+                                                seek_target,
+                                                auto_play,
+                                                PlaybackSource::LocalFile,
+                                            );
+                                        } else if let Some((v_url, a_url)) = self.progressive_streams.get(&vid).cloned() {
+                                            let (seek_ms, play_now) = if let Some(pending) = self
+                                                .pending_progressive_playback
+                                                .take()
+                                                .filter(|p| p.video_id == vid)
+                                            {
+                                                (pending.seek_ms.or(seek_target), pending.auto_play)
+                                            } else {
+                                                (seek_target, auto_play)
+                                            };
+                                            let _ = self.start_stream_playback(
+                                                &vid,
+                                                &v_url,
+                                                a_url.as_deref(),
+                                                seek_ms,
+                                                play_now,
+                                                PlaybackSource::Progressive,
+                                            );
+                                        } else if self
+                                            .pending_progressive_playback
+                                            .as_ref()
+                                            .map(|p| p.video_id == vid)
+                                            .unwrap_or(false)
+                                        {
+                                            // Progressive download is starting; wait for ProgressiveReady.
+                                        } else {
+                                            let v_uri = stream.playback_uri("v");
+                                            let a_uri = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang)
+                                                .map(|a| a.playback_uri("a"));
+                                            let _ = self.start_stream_playback(
+                                                &vid,
+                                                &v_uri,
+                                                a_uri.as_deref(),
+                                                seek_target,
+                                                auto_play,
+                                                PlaybackSource::Remote,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -3167,6 +3603,41 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
 
                 self.osd_state.tick_visibility();
 
+                // Publish full-download progress to the OSD so the player bar
+                // shows it instead of mpv's bounded cache while downloading.
+                let dl_vid = self.playing_video_id.clone().or_else(|| match &self.current_view {
+                    ViewMode::Watch(v) => Some(v.clone()),
+                    _ => None,
+                });
+                let dl_snapshot = dl_vid
+                    .as_ref()
+                    .and_then(|vid| self.buffer_downloads.get(vid))
+                    .map(|s| {
+                        (
+                            s.percent,
+                            s.is_complete,
+                            s.speed_bytes_per_sec,
+                            s.downloaded_bytes,
+                            s.total_bytes,
+                        )
+                    });
+                match dl_snapshot {
+                    Some((pct, false, speed, done, total)) if pct > 0 && pct < 100 => {
+                        self.osd_state.download_active = true;
+                        self.osd_state.download_percent = pct;
+                        self.osd_state.download_speed_bps = speed;
+                        self.osd_state.download_done_bytes = done;
+                        self.osd_state.download_total_bytes = total;
+                    }
+                    _ => {
+                        self.osd_state.download_active = false;
+                        self.osd_state.download_percent = 0;
+                        self.osd_state.download_speed_bps = 0;
+                        self.osd_state.download_done_bytes = 0;
+                        self.osd_state.download_total_bytes = 0;
+                    }
+                }
+
                 let player_opt = self.player.clone();
                 if let Some(player) = player_opt {
                     let pos_ms = player.get_position_ms();
@@ -3207,7 +3678,14 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                     self.power_manager.set_screensaver_inhibit((in_watch || pip_active) && is_playing);
 
                     // Watchdog for video load stall / error: prevent staying stuck on "Preparando video..."
-                    if in_watch && !self.osd_state.first_frame_rendered {
+                    // Local/progressive playback is fed by our own downloader and must not be
+                    // replaced by a separate remote fetch.
+                    if in_watch
+                        && !self.osd_state.first_frame_rendered
+                        && self.pending_progressive_playback.is_none()
+                        && self.progressive_playing_id.is_none()
+                        && !player.is_playing_local()
+                    {
                         if let Some(started_at) = self.video_started_at {
                             let elapsed = started_at.elapsed();
                             let has_err = player.has_error();
@@ -3282,6 +3760,12 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                                 }
                             }
                         }
+                    } else if self.pending_progressive_playback.is_none()
+                        && (self.progressive_playing_id.is_some() || player.is_playing_local())
+                        && !self.osd_state.first_frame_rendered
+                        && player.has_error()
+                    {
+                        self.osd_state.has_playback_error = true;
                     } else if self.osd_state.first_frame_rendered {
                         self.osd_state.has_playback_error = false;
                     }
@@ -3574,6 +4058,10 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                 self.video_started_at = None;
                 self.playback_retry_count = 0;
                 self.last_progress_pos_sec = 0;
+                self.playing_from_local = false;
+                self.progressive_playing_id = None;
+                self.pending_progressive_playback = None;
+                set_active_download_video(Some(&video_id));
 
                 self.previous_view = self.current_view.clone();
                 self.current_view = ViewMode::Watch(video_id.clone());
@@ -3726,39 +4214,23 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                 self.sync_player_viewport();
                 power_manager::trim_process_memory();
 
-                // Check if video is already downloaded locally (both video and audio files exist and no orphan .part)
-                let cache_dir = crate::cache_manager::video_cache_dir();
-                let v_file = cache_dir.join(format!("{video_id}_video.mp4"));
-                let a_file = cache_dir.join(format!("{video_id}_audio.mp4"));
-                let v_part = cache_dir.join(format!("{video_id}_video.part"));
-                let a_part = cache_dir.join(format!("{video_id}_audio.part"));
-
-                let is_cached = v_file.is_file()
-                    && std::fs::metadata(&v_file).map(|m| m.len() > 1024).unwrap_or(false)
-                    && (!a_file.exists() || std::fs::metadata(&a_file).map(|m| m.len() > 1024).unwrap_or(false))
-                    && !v_part.exists()
-                    && !a_part.exists();
-
-                if is_cached {
-                    let total_sz = std::fs::metadata(&v_file).map(|m| m.len()).unwrap_or(0)
-                        + a_file.metadata().map(|m| m.len()).unwrap_or(0);
-                    let title = matched_card.as_ref().map(|c| c.title.clone()).unwrap_or_else(|| self.find_video_title(&video_id));
-                    self.buffer_downloads.insert(
-                        video_id.clone(),
-                        BufferDownloadState {
-                            title,
-                            percent: 100,
-                            downloaded_bytes: total_sz,
-                            total_bytes: total_sz,
-                            speed_bytes_per_sec: 0,
-                            is_complete: true,
-                            video_path: Some(v_file.clone()),
-                            audio_path: if a_file.is_file() { Some(a_file.clone()) } else { None },
-                            started_at: unix_now(),
-                        },
-                    );
+                // Check if video is already downloaded locally (shared helper also
+                // refreshes buffer state for restored sessions / tab switches).
+                if let Some((v_file, a_file)) = self.sync_local_cache_state(&video_id) {
                     self.osd_state.is_fully_buffered = true;
                     self.playing_from_local = true;
+                    let v_str = format!("file://{}", v_file.to_string_lossy());
+                    let a_str = a_file.as_ref().map(|p| format!("file://{}", p.to_string_lossy()));
+                    let seek_ms = if target_saved_pos_ms > 0 { Some(target_saved_pos_ms) } else { None };
+                    // A cached video plays straight from disk without waiting for YouTube metadata.
+                    self.start_stream_playback(
+                        &video_id,
+                        &v_str,
+                        a_str.as_deref(),
+                        seek_ms,
+                        true,
+                        PlaybackSource::LocalFile,
+                    );
                 } else {
                     self.osd_state.is_fully_buffered = false;
                     self.playing_from_local = false;
@@ -3942,57 +4414,110 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                             && self.player.as_ref().map(|p| p.is_playing()).unwrap_or(false);
 
                         if is_still_active_tab && !another_video_already_playing {
-                            if let Some(player) = &self.player {
+                            let vid_for_play = details.video_id.clone();
+                            let already_local_playback = self.playing_video_id.as_deref() == Some(vid_for_play.as_str())
+                                && (self.playing_from_local
+                                    || self.progressive_playing_id.as_deref() == Some(vid_for_play.as_str()));
+                            if already_local_playback {
+                                // Startup already launched this cached/progressive stream; keep it intact.
+                                if let Some(player) = &self.player {
+                                    let stream_height = best_stream.map(|s| s.height).unwrap_or(1080);
+                                    player.set_stream_buffer_profile(stream_height, self.power_profile);
+                                }
+                                set_active_download_video(Some(&vid_for_play));
+                            } else {
                                 let stream_height = best_stream.map(|s| s.height).unwrap_or(1080);
-                                player.set_stream_buffer_profile(stream_height, self.power_profile);
-                                let (video_uri, audio_uri) = if let Some(buf_state) = self.buffer_downloads.get(&details.video_id) {
-                                    if buf_state.is_complete && buf_state.video_path.is_some() {
-                                        let v_p = buf_state.video_path.as_ref().unwrap();
-                                        let v_str = format!("file://{}", v_p.to_string_lossy());
-                                        let a_str = buf_state.audio_path.as_ref().map(|p| format!("file://{}", p.to_string_lossy()));
-                                        (v_str, a_str)
-                                    } else {
-                                        let v = best_stream.map(|s| s.playback_uri("v")).unwrap_or_default();
-                                        let a = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang).map(|s| s.playback_uri("a"));
-                                        (v, a)
-                                    }
-                                } else {
-                                    let v = best_stream.map(|s| s.playback_uri("v")).unwrap_or_default();
-                                    let a = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang).map(|s| s.playback_uri("a"));
-                                    (v, a)
-                                };
+                                if let Some(player) = &self.player {
+                                    player.set_stream_buffer_profile(stream_height, self.power_profile);
+                                }
+                                let suppress_autoplay = self.suppress_autoplay_on_launch;
+                                let auto_play = !suppress_autoplay;
+                                let local_paths = self.sync_local_cache_state(&vid_for_play);
+                                let progressive_ready = self.progressive_streams.get(&vid_for_play).cloned();
+                                let download_in_progress = self
+                                    .buffer_downloads
+                                    .get(&vid_for_play)
+                                    .map(|s| s.percent > 0 && !s.is_complete)
+                                    .unwrap_or(false);
+                                let remote_v = best_stream.map(|s| s.playback_uri("v")).unwrap_or_default();
+                                let remote_a = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang)
+                                    .map(|s| s.playback_uri("a"));
 
-                                if !video_uri.is_empty() {
-                                    crate::diagnostics::log_event("STREAM", &format!("Launching playback for: {}", details.video_id));
-                                    self.osd_state.has_playback_error = false;
-                                    let suppress_autoplay = self.suppress_autoplay_on_launch;
+                                if let Some((v_file, a_file)) = local_paths {
                                     self.suppress_autoplay_on_launch = false;
-
-                                    if suppress_autoplay {
-                                        self.osd_state.is_playing = false;
-                                        self.playing_video_id = Some(details.video_id.clone());
-                                        self.video_started_at = None;
-                                        self.playback_retry_count = 0;
-                                        if let Err(e) = player.play_stream_with_seek_paused(&video_uri, audio_uri.as_deref(), initial_seek_ms) {
-                                            eprintln!("[Playback Error] failed to launch stream paused: {e}");
-                                            self.osd_state.has_playback_error = true;
-                                        }
+                                    self.pending_progressive_playback = None;
+                                    let v_str = format!("file://{}", v_file.to_string_lossy());
+                                    let a_str = a_file.as_ref().map(|p| format!("file://{}", p.to_string_lossy()));
+                                    self.start_stream_playback(
+                                        &vid_for_play,
+                                        &v_str,
+                                        a_str.as_deref(),
+                                        initial_seek_ms,
+                                        auto_play,
+                                        PlaybackSource::LocalFile,
+                                    );
+                                } else if let Some((v_url, a_url)) = progressive_ready {
+                                    self.suppress_autoplay_on_launch = false;
+                                    self.pending_progressive_playback = None;
+                                    self.start_stream_playback(
+                                        &vid_for_play,
+                                        &v_url,
+                                        a_url.as_deref(),
+                                        initial_seek_ms,
+                                        auto_play,
+                                        PlaybackSource::Progressive,
+                                    );
+                                } else if details.is_live {
+                                    if !remote_v.is_empty() {
+                                        crate::diagnostics::log_event("STREAM", &format!("Launching playback for: {}", vid_for_play));
+                                        self.suppress_autoplay_on_launch = false;
+                                        self.start_stream_playback(
+                                            &vid_for_play,
+                                            &remote_v,
+                                            remote_a.as_deref(),
+                                            initial_seek_ms,
+                                            auto_play,
+                                            PlaybackSource::Remote,
+                                        );
                                     } else {
-                                        self.osd_state.is_playing = true;
-                                        self.playing_video_id = Some(details.video_id.clone());
-                                        self.video_started_at = Some(std::time::Instant::now());
-                                        self.playback_retry_count = 0;
-                                        if let Err(e) = player.play_stream_with_seek(&video_uri, audio_uri.as_deref(), initial_seek_ms) {
-                                            eprintln!("[Playback Error] failed to launch stream: {e}");
-                                            self.osd_state.has_playback_error = true;
-                                        }
+                                        self.osd_state.has_playback_error = true;
                                     }
+                                } else if self.config.full_buffer_tabs || download_in_progress {
+                                    // Defer web playback: the progressive download provides
+                                    // the local stream mpv will play (single network fetch).
+                                    self.suppress_autoplay_on_launch = false;
+                                    self.pending_progressive_playback = Some(PendingProgressivePlayback {
+                                        video_id: vid_for_play.clone(),
+                                        seek_ms: initial_seek_ms,
+                                        auto_play,
+                                    });
+                                    self.osd_state.has_playback_error = false;
+                                    self.osd_state.is_playing = auto_play;
+                                    self.playing_video_id = Some(vid_for_play.clone());
+                                    self.video_started_at = None;
+                                    self.playback_retry_count = 0;
+                                    self.playing_from_local = false;
+                                    self.progressive_playing_id = None;
+                                    self.osd_state.first_frame_rendered = false;
+                                    self.osd_state.is_fully_buffered = false;
+                                    self.osd_state.is_buffering = false;
+                                    set_active_download_video(Some(&vid_for_play));
+                                } else if !remote_v.is_empty() {
+                                    crate::diagnostics::log_event("STREAM", &format!("Launching playback for: {}", vid_for_play));
+                                    self.suppress_autoplay_on_launch = false;
+                                    self.start_stream_playback(
+                                        &vid_for_play,
+                                        &remote_v,
+                                        remote_a.as_deref(),
+                                        initial_seek_ms,
+                                        auto_play,
+                                        PlaybackSource::Remote,
+                                    );
                                 } else {
                                     self.osd_state.has_playback_error = true;
                                 }
-
-                                self.sync_player_viewport();
                             }
+                            self.sync_player_viewport();
                         }
 
                         // Trigger thumbnail downloads: prioritize channel avatar and top 4 recommendations immediately;
@@ -4024,7 +4549,7 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                         }
                         if self.config.full_buffer_tabs
                             && !details.is_live
-                            && !self.buffer_downloads.get(&details.video_id).map(|s| s.is_complete).unwrap_or(false)
+                            && self.sync_local_cache_state(&details.video_id).is_none()
                         {
                             tasks.push(self.update(Message::TriggerFullBuffer(details.video_id.clone())));
                         }
@@ -4727,6 +5252,24 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
             }
 
             Message::PlayPauseToggle => {
+                let pending_view_toggle = match &self.current_view {
+                    ViewMode::Watch(v) => self
+                        .pending_progressive_playback
+                        .as_ref()
+                        .map(|p| &p.video_id == v)
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if pending_view_toggle {
+                    if let Some(pending) = self.pending_progressive_playback.as_mut() {
+                        pending.auto_play = !pending.auto_play;
+                        let is_play = pending.auto_play;
+                        self.osd_state.is_playing = is_play;
+                        self.osd_state.play_pause_anim = Some((std::time::Instant::now(), is_play));
+                        self.power_manager.set_screensaver_inhibit(is_play);
+                    }
+                    return Task::none();
+                }
                 if let ViewMode::Watch(ref view_vid) = self.current_view {
                     if self.playing_video_id.as_deref() != Some(view_vid.as_str())
                         && (self.pip_window_id.is_none()
@@ -4768,21 +5311,32 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
 
                             if let Some(stream) = select_best_stream(&details.video_streams, &self.config) {
                                 let stream_height = stream.height;
-                                let (v_uri, a_uri) = if let Some(buf_state) = self.buffer_downloads.get(&vid) {
-                                    if buf_state.is_complete && buf_state.video_path.is_some() {
-                                        let v_p = buf_state.video_path.as_ref().unwrap();
-                                        let v_str = format!("file://{}", v_p.to_string_lossy());
-                                        let a_str = buf_state.audio_path.as_ref().map(|p| format!("file://{}", p.to_string_lossy()));
-                                        (v_str, a_str)
-                                    } else {
-                                        let v = stream.playback_uri("v");
-                                        let a = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang).map(|s| s.playback_uri("a"));
-                                        (v, a)
-                                    }
+                                let local_paths = self.sync_local_cache_state(&vid);
+                                let progressive_ready = self.progressive_streams.get(&vid).cloned();
+                                let download_in_progress = self
+                                    .buffer_downloads
+                                    .get(&vid)
+                                    .map(|s| s.percent > 0 && !s.is_complete)
+                                    .unwrap_or(false);
+                                let defer_progressive = local_paths.is_none()
+                                    && progressive_ready.is_none()
+                                    && !details.is_live
+                                    && (download_in_progress || self.config.full_buffer_tabs);
+                                let (v_uri, a_uri, source) = if let Some((v_file, a_file)) = local_paths {
+                                    let v_str = format!("file://{}", v_file.to_string_lossy());
+                                    let a_str = a_file
+                                        .as_ref()
+                                        .map(|p| format!("file://{}", p.to_string_lossy()));
+                                    (v_str, a_str, Some(PlaybackSource::LocalFile))
+                                } else if let Some((v_url, a_url)) = progressive_ready {
+                                    (v_url, a_url, Some(PlaybackSource::Progressive))
+                                } else if defer_progressive {
+                                    (String::new(), None, None)
                                 } else {
                                     let v = stream.playback_uri("v");
-                                    let a = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang).map(|s| s.playback_uri("a"));
-                                    (v, a)
+                                    let a = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang)
+                                        .map(|s| s.playback_uri("a"));
+                                    (v, a, Some(PlaybackSource::Remote))
                                 };
                                 let seek_target = self
                                     .tabs
@@ -4810,22 +5364,43 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                                 }
 
                                 if details.video_streams.is_empty() {
-                            self.osd_state.has_playback_error = true;
-                        }
-                        self.watch_details = Some(details);
-                                self.playing_video_id = Some(vid.clone());
-                                self.video_started_at = Some(std::time::Instant::now());
-                                self.osd_state.is_playing = true;
+                                    self.osd_state.has_playback_error = true;
+                                }
+                                self.watch_details = Some(details);
                                 self.inactive_tab_osd_state.is_playing = true;
-                                self.osd_state.first_frame_rendered = false;
-                                self.osd_state.has_playback_error = false;
                                 self.osd_state.play_pause_anim = Some((std::time::Instant::now(), true));
                                 self.seek_suppress_until = Some(std::time::Instant::now() + Duration::from_millis(800));
                                 self.power_manager.set_screensaver_inhibit(true);
-
                                 player.set_stream_buffer_profile(stream_height, self.power_profile);
 
-                                let _ = player.play_stream_with_seek(&v_uri, a_uri.as_deref(), seek_target);
+                                if let Some(source) = source {
+                                    let _ = self.start_stream_playback(
+                                        &vid,
+                                        &v_uri,
+                                        a_uri.as_deref(),
+                                        seek_target,
+                                        true,
+                                        source,
+                                    );
+                                } else {
+                                    self.pending_progressive_playback = Some(PendingProgressivePlayback {
+                                        video_id: vid.clone(),
+                                        seek_ms: seek_target,
+                                        auto_play: true,
+                                    });
+                                    self.playing_video_id = Some(vid.clone());
+                                    self.video_started_at = None;
+                                    self.playback_retry_count = 0;
+                                    self.playing_from_local = false;
+                                    self.progressive_playing_id = None;
+                                    self.osd_state.is_playing = true;
+                                    self.osd_state.first_frame_rendered = false;
+                                    self.osd_state.has_playback_error = false;
+                                    self.osd_state.is_fully_buffered = false;
+                                    self.osd_state.is_buffering = false;
+                                    set_active_download_video(Some(&vid));
+                                    start_tasks.push(self.update(Message::TriggerFullBuffer(vid.clone())));
+                                }
                                 self.sync_player_viewport();
                                 return Task::batch(start_tasks);
                             }
@@ -4868,6 +5443,8 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                 self.playing_video_id = None;
                 self.video_started_at = None;
                 self.playback_retry_count = 0;
+                self.playing_from_local = false;
+                self.progressive_playing_id = None;
                 self.osd_state.is_playing = false;
                 self.power_manager.set_screensaver_inhibit(false);
                 crate::power_manager::purge_working_set_on_idle();
@@ -4877,6 +5454,23 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
             Message::Seek(target_secs) => {
                 crate::diagnostics::session_seek_start(self.osd_state.current_pos_secs * 1000, target_secs * 1000);
                 self.osd_state.close_all_menus();
+                let pending_seek = match &self.current_view {
+                    ViewMode::Watch(v) => self
+                        .pending_progressive_playback
+                        .as_ref()
+                        .map(|p| &p.video_id == v)
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if pending_seek {
+                    if let Some(pending) = self.pending_progressive_playback.as_mut() {
+                        pending.seek_ms = Some(target_secs * 1000);
+                    }
+                    self.osd_state.current_pos_secs = target_secs;
+                    self.osd_state.buffered_pos_secs = target_secs;
+                    self.seek_suppress_until = Some(std::time::Instant::now() + Duration::from_millis(800));
+                    return Task::none();
+                }
                 if let Some(player) = &self.player {
                     let target_ms = target_secs * 1000;
                     // Deferred hot-swap: if video finished downloading while playing from web, switch to local seamlessly on seek
@@ -4921,6 +5515,33 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
             }
 
             Message::SeekRelative(delta) => {
+                let pending_seek = match &self.current_view {
+                    ViewMode::Watch(v) => self
+                        .pending_progressive_playback
+                        .as_ref()
+                        .map(|p| &p.video_id == v)
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if pending_seek {
+                    let cur_ms = self
+                        .pending_progressive_playback
+                        .as_ref()
+                        .and_then(|p| p.seek_ms)
+                        .unwrap_or(self.osd_state.current_pos_secs * 1000);
+                    let target_ms = if delta < 0 {
+                        cur_ms.saturating_sub((-delta as u64) * 1000)
+                    } else {
+                        cur_ms.saturating_add((delta as u64) * 1000)
+                    };
+                    if let Some(pending) = self.pending_progressive_playback.as_mut() {
+                        pending.seek_ms = Some(target_ms);
+                    }
+                    self.osd_state.current_pos_secs = target_ms / 1000;
+                    self.seek_suppress_until = Some(std::time::Instant::now() + Duration::from_millis(800));
+                    self.osd_state.trigger_seek_feedback(delta);
+                    return Task::none();
+                }
                 if let Some(player) = &self.player {
                     let cur_ms = player.get_position_ms();
                     let target_ms = if delta < 0 {
@@ -6408,25 +7029,51 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                 self.osd_state.has_playback_error = false;
                 self.osd_state.first_frame_rendered = false;
                 self.osd_state.is_buffering = false;
-                if let (Some(details), Some(player)) = (&self.watch_details, &self.player) {
-                    let stream = details
-                        .video_streams
-                        .iter()
-                        .find(|s| s.codecs.starts_with("avc1") && s.height <= 1080)
-                        .or_else(|| details.video_streams.first());
-
-                    if let Some(stream) = stream {
-                        let v_uri = stream.playback_uri("v");
-                        let a_uri = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang).map(|s| s.playback_uri("a"));
-                        self.video_started_at = Some(std::time::Instant::now());
-                        let seek_pos = if self.osd_state.current_pos_secs >= 1 {
-                            Some(self.osd_state.current_pos_secs * 1000)
-                        } else {
-                            None
-                        };
-                        if let Err(e) = player.play_stream_with_seek(&v_uri, a_uri.as_deref(), seek_pos) {
-                            eprintln!("[RetryPlayback Error] failed to launch stream: {e}");
-                            self.osd_state.has_playback_error = true;
+                if let Some(details) = self.watch_details.clone() {
+                    let vid = details.video_id.clone();
+                    let seek_pos = if self.osd_state.current_pos_secs >= 1 {
+                        Some(self.osd_state.current_pos_secs * 1000)
+                    } else {
+                        None
+                    };
+                    let local_paths = self.sync_local_cache_state(&vid);
+                    let progressive_ready = self.progressive_streams.get(&vid).cloned();
+                    if let Some((v_file, a_file)) = local_paths {
+                        let v_str = format!("file://{}", v_file.to_string_lossy());
+                        let a_str = a_file
+                            .as_ref()
+                            .map(|p| format!("file://{}", p.to_string_lossy()));
+                        let _ = self.start_stream_playback(
+                            &vid,
+                            &v_str,
+                            a_str.as_deref(),
+                            seek_pos,
+                            true,
+                            PlaybackSource::LocalFile,
+                        );
+                    } else if let Some((v_url, a_url)) = progressive_ready {
+                        let _ = self.start_stream_playback(
+                            &vid,
+                            &v_url,
+                            a_url.as_deref(),
+                            seek_pos,
+                            true,
+                            PlaybackSource::Progressive,
+                        );
+                    } else if let Some(player) = &self.player {
+                        let stream = details
+                            .video_streams
+                            .iter()
+                            .find(|s| s.codecs.starts_with("avc1") && s.height <= 1080)
+                            .or_else(|| details.video_streams.first());
+                        if let Some(stream) = stream {
+                            let v_uri = stream.playback_uri("v");
+                            let a_uri = select_best_audio_stream(&details.audio_streams, self.config.preferred_audio_lang)
+                                .map(|s| s.playback_uri("a"));
+                            if let Err(e) = player.play_stream_with_seek(&v_uri, a_uri.as_deref(), seek_pos) {
+                                eprintln!("[RetryPlayback Error] failed to launch stream: {e}");
+                                self.osd_state.has_playback_error = true;
+                            }
                         }
                     }
                 }
@@ -6687,7 +7334,16 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                     self.active_tab_idx = Some(idx);
                     self.save_session();
                     let vid = self.tabs[idx].video_id.clone();
+                    if self
+                        .pending_progressive_playback
+                        .as_ref()
+                        .map(|p| p.video_id != vid)
+                        .unwrap_or(false)
+                    {
+                        self.pending_progressive_playback = None;
+                    }
                     if vid.is_empty() {
+                        set_active_download_video(None);
                         self.current_view = ViewMode::Home;
                         self.search_query.clear();
                         self.search_input_focused = true;
@@ -6697,6 +7353,7 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                         let scroll_top = self.reset_home_scroll_task();
                         return Task::batch([focus_task, scroll_top]);
                     } else {
+                        set_active_download_video(Some(&vid));
                         // Si es el video que ya está reproduciéndose (ej. en background o PiP), retornar fluidamente
                         if self.playing_video_id.as_deref() == Some(vid.as_str()) {
                             let scroll_reset_task = self.reset_watch_scroll_task();
@@ -6752,13 +7409,20 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                             self.inactive_tab_osd_state.is_buffering = false;
                             self.inactive_tab_osd_state.has_playback_error = false;
 
-                            let is_completed_buf = self.buffer_downloads.get(&vid).map(|s| s.is_complete).unwrap_or(false);
+                            let disk_cached = self.sync_local_cache_state(&vid).is_some();
+                            let is_completed_buf = disk_cached
+                                || self.buffer_downloads.get(&vid).map(|s| s.is_complete).unwrap_or(false);
                             self.inactive_tab_osd_state.is_fully_buffered = is_completed_buf;
+                            let cached_is_live = cached.is_live;
 
                             let thumb_task = self.ensure_watch_thumbnails_queued(&cached);
                             self.watch_details = Some(cached);
                             self.sync_player_viewport();
-                            return Task::batch([scroll_reset_task, thumb_task]);
+                            let mut tasks = vec![scroll_reset_task, thumb_task];
+                            if self.config.full_buffer_tabs && !cached_is_live && !is_completed_buf {
+                                tasks.push(self.update(Message::TriggerFullBuffer(vid.clone())));
+                            }
+                            return Task::batch(tasks);
                         } else {
                             // Video diferente: NO poner pausa al anterior ni reproducir automáticamente este,
                             // ni abrir ventana PiP forzada al cambiar de pestañas.
@@ -6833,6 +7497,21 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                                 Message::WatchDetailsLoadedPassive,
                             );
                             tasks.push(fetch_task);
+
+                            let disk_cached = self.sync_local_cache_state(&vid).is_some();
+                            self.inactive_tab_osd_state.is_fully_buffered = disk_cached;
+                            let is_live_tab = self
+                                .home_videos
+                                .iter()
+                                .find(|v| v.video_id == vid)
+                                .map(|v| v.is_live)
+                                .unwrap_or(false);
+                            if self.config.full_buffer_tabs
+                                && !is_live_tab
+                                && !disk_cached
+                            {
+                                tasks.push(self.update(Message::TriggerFullBuffer(vid.clone())));
+                            }
 
                             self.sync_player_viewport();
                             return Task::batch(tasks);
@@ -8034,10 +8713,34 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                     }
                 }
 
+                // Already downloaded on disk: recognize and expose it immediately.
+                if self.sync_local_cache_state(&video_id).is_some() {
+                    return Task::none();
+                }
+
+                let is_current_video = self.playing_video_id.as_deref() == Some(video_id.as_str())
+                    || matches!(&self.current_view, ViewMode::Watch(v) if v == &video_id);
+                let is_active_tab = self
+                    .active_tab_idx
+                    .and_then(|i| self.tabs.get(i))
+                    .map(|t| t.video_id == video_id)
+                    .unwrap_or(false);
+                let priority = is_current_video || is_active_tab;
+
                 if let Some(state) = self.buffer_downloads.get(&video_id) {
-                    if state.is_complete || (state.percent > 0 && state.percent < 100) {
+                    if state.is_complete {
                         return Task::none();
                     }
+                    if state.percent > 0 && state.percent < 100 {
+                        if priority {
+                            set_active_download_video(Some(&video_id));
+                        }
+                        self.switch_to_progressive_if_needed(&video_id);
+                        return Task::none();
+                    }
+                }
+                if priority {
+                    set_active_download_video(Some(&video_id));
                 }
                 let title = self.find_video_title(&video_id);
                 self.buffer_downloads.insert(
@@ -8068,7 +8771,32 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                     None
                 };
 
-                start_full_buffer_task(self.innertube.clone(), video_id, title, known_streams)
+                start_full_buffer_task(self.innertube.clone(), video_id, title, known_streams, priority)
+            }
+
+            Message::ProgressiveReady(video_id, video_uri, audio_uri) => {
+                self.progressive_streams
+                    .insert(video_id.clone(), (video_uri.clone(), audio_uri.clone()));
+                let pending_matches = self
+                    .pending_progressive_playback
+                    .as_ref()
+                    .map(|p| p.video_id == video_id)
+                    .unwrap_or(false);
+                if pending_matches && self.player.is_some() {
+                    if let Some(pending) = self.pending_progressive_playback.take() {
+                        let _ = self.start_stream_playback(
+                            &video_id,
+                            &video_uri,
+                            audio_uri.as_deref(),
+                            pending.seek_ms,
+                            pending.auto_play,
+                            PlaybackSource::Progressive,
+                        );
+                    }
+                } else if self.player.is_some() {
+                    let _ = self.switch_to_progressive_if_needed(&video_id);
+                }
+                Task::none()
             }
 
             Message::FullBufferTitle(video_id, title) => {
@@ -8120,6 +8848,7 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
                     },
                 );
 
+                self.progressive_streams.remove(&video_id);
                 if self.playing_video_id.as_deref() == Some(&video_id) {
                     self.osd_state.is_fully_buffered = true;
                 }
@@ -8130,12 +8859,44 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
 
             Message::FullBufferError(video_id, err) => {
                 eprintln!("[Mitub Full Buffer Error for {video_id}]: {err}");
+                let had_pending = self
+                    .pending_progressive_playback
+                    .as_ref()
+                    .map(|p| p.video_id == video_id)
+                    .unwrap_or(false);
+                let was_progressive = self.playing_video_id.as_deref() == Some(video_id.as_str())
+                    && self.progressive_playing_id.as_deref() == Some(video_id.as_str());
+                let player_state = self.player.as_ref().map(|p| (p.get_position_ms(), p.is_playing()));
                 if let Some(state) = self.buffer_downloads.get_mut(&video_id) {
                     state.percent = 0;
                     state.downloaded_bytes = 0;
                     state.total_bytes = 0;
                     state.speed_bytes_per_sec = 0;
                     state.is_complete = false;
+                }
+                self.progressive_streams.remove(&video_id);
+                if had_pending {
+                    if let Some(pending) = self.pending_progressive_playback.take() {
+                        let fallback_seek = pending.seek_ms.or_else(|| {
+                            if self.osd_state.current_pos_secs >= 1 {
+                                Some(self.osd_state.current_pos_secs * 1000)
+                            } else {
+                                None
+                            }
+                        });
+                        let _ = self.fallback_progressive_to_remote(
+                            &video_id,
+                            fallback_seek,
+                            pending.auto_play,
+                        );
+                    }
+                } else if was_progressive {
+                    let (pos_ms, playing_now) = player_state.unwrap_or((
+                        self.osd_state.current_pos_secs * 1000,
+                        self.osd_state.is_playing,
+                    ));
+                    let seek_ms = if pos_ms > 500 { Some(pos_ms) } else { None };
+                    let _ = self.fallback_progressive_to_remote(&video_id, seek_ms, playing_now);
                 }
                 Task::none()
             }
@@ -8168,6 +8929,11 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
 
             Message::DeleteDownloadedVideo(video_id) => {
                 self.buffer_downloads.remove(&video_id);
+                self.progressive_streams.remove(&video_id);
+                if self.playing_video_id.as_deref() == Some(video_id.as_str()) {
+                    self.playing_from_local = false;
+                    self.osd_state.is_fully_buffered = false;
+                }
                 self.cached_videos.retain(|(id, _, _, _)| id != &video_id);
                 let vid = video_id.clone();
                 Task::perform(
@@ -8263,6 +9029,7 @@ fn apply_squircle_mask(rgba: &mut image_crate::RgbaImage, radius: u32) {
 
             Message::ClearCache => {
                 self.buffer_downloads.clear();
+                self.progressive_streams.clear();
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(crate::cache_manager::clear_all_cache)

@@ -217,6 +217,63 @@ pub fn view_watch_page<'a, Message: Clone + 'static>(
         hide_cursor,
     );
 
+    let fs_download_badge: Option<Element<'a, Message>> = if is_fullscreen && !is_pip_active {
+        if let Some((pct, is_complete, _done, _total, speed)) = buffer_status {
+            if !is_complete && pct > 0 && pct < 100 {
+                let speed_str = crate::cache_manager::format_speed(speed);
+                let label = if speed_str.is_empty() {
+                    format!("Descargando {pct}%")
+                } else {
+                    format!("Descargando {pct}% · {speed_str}")
+                };
+                let bar_width = 180.0_f32;
+                let fill_width = (bar_width * (pct as f32 / 100.0)).clamp(1.0, bar_width);
+                let bar = container(
+                    container(Space::new(Length::Fixed(fill_width), Length::Fixed(4.0)))
+                        .width(Length::Fixed(fill_width))
+                        .height(Length::Fixed(4.0))
+                        .style(|_t| container::Style {
+                            background: Some(iced::Color::from_rgb8(0x3e, 0xa6, 0xff).into()),
+                            border: iced::border::rounded(2),
+                            ..container::Style::default()
+                        })
+                )
+                .width(Length::Fixed(bar_width))
+                .height(Length::Fixed(4.0))
+                .style(|_t| container::Style {
+                    background: Some(iced::Color::from_rgba(1.0, 1.0, 1.0, 0.22).into()),
+                    border: iced::border::rounded(2),
+                    ..container::Style::default()
+                });
+                let badge = container(
+                    column![
+                        text(label).size(12).color(COLOR_TEXT_PRIMARY),
+                        bar,
+                    ]
+                    .spacing(6)
+                    .align_x(Alignment::Center),
+                )
+                .padding([8, 12])
+                .style(osd_container);
+                Some(
+                    container(badge)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(iced::alignment::Horizontal::Right)
+                        .align_y(iced::alignment::Vertical::Top)
+                        .padding([14, 16])
+                        .into(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let controls_bar = view_control_bar(
         osd_state,
         &details.video_streams,
@@ -596,6 +653,9 @@ pub fn view_watch_page<'a, Message: Clone + 'static>(
             .style(if is_pip_active { main_container } else { transparent_player_container });
 
         let mut fs_layers = vec![fs_player_container.into()];
+        if let Some(dl_badge) = fs_download_badge {
+            fs_layers.push(dl_badge);
+        }
         if let Some(ripple) = make_ripple() {
             fs_layers.push(ripple);
         }

@@ -121,6 +121,36 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Returns the final local paths for a fully downloaded video:
+/// `(video_path, optional_audio_path, total_size)`.
+///
+/// Incomplete `.part` files with data are rejected so a resumed download is
+/// never mistaken for a finished cache entry.
+pub fn cached_video_paths(video_id: &str) -> Option<(PathBuf, Option<PathBuf>, u64)> {
+    let dir = video_cache_dir();
+    let v_path = dir.join(format!("{video_id}_video.mp4"));
+    let a_path = dir.join(format!("{video_id}_audio.mp4"));
+    let v_part = dir.join(format!("{video_id}_video.part"));
+    let a_part = dir.join(format!("{video_id}_audio.part"));
+
+    let v_len = fs::metadata(&v_path).ok().map(|m| m.len()).unwrap_or(0);
+    if !v_path.is_file() || v_len <= 1024 {
+        return None;
+    }
+    let non_empty_part = |p: &PathBuf| fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false);
+    if non_empty_part(&v_part) || non_empty_part(&a_part) {
+        return None;
+    }
+    let a_len = fs::metadata(&a_path).ok().map(|m| m.len()).unwrap_or(0);
+    let audio = if a_path.is_file() && a_len > 1024 {
+        Some(a_path)
+    } else {
+        None
+    };
+    let size = v_len + audio.as_ref().map(|_| a_len).unwrap_or(0);
+    Some((v_path, audio, size))
+}
+
 /// Lists fully cached videos as (video_id, title, total bytes, downloaded_at).
 pub fn list_cached_videos() -> Vec<(String, String, u64, i64)> {
     let mut out = Vec::new();

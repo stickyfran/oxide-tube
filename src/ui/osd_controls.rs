@@ -608,6 +608,11 @@ pub struct OsdState {
     pub has_playback_error: bool,
     pub is_fully_buffered: bool,
     pub is_live: bool,
+    pub download_active: bool,
+    pub download_percent: u8,
+    pub download_speed_bps: u64,
+    pub download_done_bytes: u64,
+    pub download_total_bytes: u64,
 }
 
 impl Default for OsdState {
@@ -645,6 +650,11 @@ impl Default for OsdState {
             has_playback_error: false,
             is_fully_buffered: false,
             is_live: false,
+            download_active: false,
+            download_percent: 0,
+            download_speed_bps: 0,
+            download_done_bytes: 0,
+            download_total_bytes: 0,
         }
     }
 }
@@ -1220,6 +1230,8 @@ pub fn view_control_bar<'a, Message: Clone + 'static>(
 
     let buffered_ratio = if state.is_fully_buffered {
         1.0
+    } else if state.download_active && state.download_percent > 0 {
+        (state.download_percent as f32 / 100.0).clamp(0.0, 1.0)
     } else if effective_dur > 0 {
         (state.buffered_pos_secs as f32 / effective_dur as f32).clamp(progress_ratio, 1.0)
     } else {
@@ -1353,7 +1365,19 @@ pub fn view_control_bar<'a, Message: Clone + 'static>(
     };
 
     if !state.is_fully_buffered {
-        if state.is_buffering {
+        if state.download_active {
+            let speed_str = crate::cache_manager::format_speed(state.download_speed_bps);
+            let label = if speed_str.is_empty() {
+                format!("Descargando {}%", state.download_percent)
+            } else {
+                format!("Descargando {}% · {}", state.download_percent, speed_str)
+            };
+            time_items = time_items.push(
+                text(label)
+                    .size(11)
+                    .color(COLOR_ACCENT_RED),
+            );
+        } else if state.is_buffering {
             time_items = time_items.push(
                 text(format!("(Cargando buffer {}%)", state.buffering_percent))
                     .size(11)
