@@ -1494,7 +1494,7 @@ fn start_full_buffer_task(
                 .build()
                 .unwrap_or_default();
 
-            let progress_sender = output.clone();
+            let mut progress_sender = output.clone();
             let progress_done = Arc::new(AtomicBool::new(false));
             let ticker_done = progress_done.clone();
             let ticker_video = v_state.clone();
